@@ -12099,12 +12099,18 @@ def _t_pins(ck):
         # account to name it (dragonfly 2026-12-07: a pin on an account's
         # fallback slot sent an unrelated unnamed window to that surface).
         _sh = {"source": "titan", "title": "titan", "output": "o",
+               "app_id": "google-chrome",
                "pos": [1, 2], "size": [3, 4],
                "pinned": {"output": "o", "pos": [1, 2], "size": [3, 4]}}
         _pw = dict(_sh, title="titan:abc")
         ck("shared-slot-is-the-source-alone-key",
            engine.shared_slot(_sh) and not engine.shared_slot(_pw)
            and not engine.shared_slot({"title": "titan"}))
+        # AND AN APP NO PLUGIN OWNS keys by the account's name as its OWN
+        # key, so its pin is the user's and stays.
+        _ap = dict(_sh, app_id="zzz-unowned-app")
+        ck("shared-slot-not-for-an-app-no-plugin-names",
+           not engine.shared_slot(_ap) and engine.pin_of(_ap) is not None)
         ck("shared-slot-has-no-pin",
            engine.pin_of(_sh) is None and engine.pin_of(_pw) is not None)
         _new = engine.carry_pin(dict(_sh, pinned=None), _sh, True, 5)

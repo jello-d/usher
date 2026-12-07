@@ -5174,11 +5174,19 @@ def pin_record(e, when):
 
 def shared_slot(e):
     """Is `e` an account's SHARED fallback slot: keyed by its source name
-    alone, so any of that account's windows with no per-window identity
-    matches it? PURE. Indexed siblings keep the bare identity as their
-    key-title, so they answer the same."""
+    alone for an app whose windows are named one by one, so any of that
+    account's windows of the app that is not named YET matches it? Indexed
+    siblings keep the bare identity as their key-title, so they answer the
+    same.
+
+    ONLY FOR AN APP A PLUGIN OWNS (Chrome, kitty), whose windows the account
+    names individually. For an app no plugin owns (Slack, a Chrome app
+    window, Zoom) the source-alone key IS that app's own key on that account,
+    exactly as the owner's app-id-only key is, and a pin on it is the user's
+    real placement. The first cut of this rule took those pins away."""
     e = e or {}
-    return bool(e.get("source")) and (e.get("title") or "") == e["source"]
+    return (bool(e.get("source")) and (e.get("title") or "") == e["source"]
+            and is_owned(e.get("app_id") or ""))
 
 
 def pin_of(e):
