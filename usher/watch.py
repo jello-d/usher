@@ -675,9 +675,11 @@ class Watcher:
         # problem, not a reason to leave it adrift. Distinct from a window
         # OPENED mid-session, which the settled mode deliberately leaves alone.
         self.late_ok = set()
-        # vid -> the identity a window had when it was placed from a SEED (a
-        # guess from the surface map). When it later resolves to an identity
-        # the store knows, the guess must give way: see _renamed_from_seed.
+        # vid -> the identity a window had when usher GUESSED for it: placed
+        # from a SEED (the surface map), or placed or refused under its
+        # account's SHARED fallback (engine.shared_ident). When it later
+        # resolves to an identity the store knows, the guess must give way:
+        # see _renamed_from_seed.
         self.seeded_as = {}
         # THE NETWORK HOLD: when to ask NetworkManager next, and whether a
         # release is running (it launches apps, which can take seconds, so it
@@ -1106,7 +1108,7 @@ class Watcher:
             return None
         e, skey, seeded = c
         return self._seat_and_record(v, vid, app, title, e, skey, seeded,
-                                     pinned, dock_chance, _ident)
+                                     pinned, dock_chance, _ident, _src)
 
     def _place_gate(self, v):
         """_place_view's first phase: may this view be considered at all?
@@ -1114,7 +1116,8 @@ class Watcher:
         vid = v.get("id")
         if vid is None:
             return None
-        renamed = vid in self.placed and self._renamed_from_seed(v)
+        # A GUESS AWAITING ITS NAME, placed OR refused: see seeded_as.
+        renamed = vid in self.seeded_as and self._renamed_from_seed(v)
         if vid in self.placed and not renamed:
             return None
         if v.get("parent", -1) != -1:
@@ -1228,7 +1231,7 @@ class Watcher:
         # entitlement owns the settled gate, one mechanism each.
         dock_chance = vid in self.redisplay_ok or renamed
         if renamed:
-            logline(f"named after a seeded placement, re-placing: "
+            logline(f"named after a guessed placement, re-placing: "
                     f"{app[:18]} | {title[:30]}")
         elif dock_chance:
             with self.lock:
@@ -1392,6 +1395,15 @@ class Watcher:
                     self.slot_said.add((vid, skey))
             if _first:
                 logline(f"slot taken, left in place: {app} | {title[:34]}")
+            # REFUSED UNDER ITS ACCOUNT'S SHARED FALLBACK is a guess too: the
+            # window is not named YET, and the slot it was refused is some
+            # other window's. Owed one placement once it is named, exactly as
+            # a seed is (dragonfly 2026-12-07: four work Chrome windows were
+            # refused at 13:47:24, named 24s later after place mode had
+            # ended, and left stacked at the cascade).
+            if engine.shared_ident(app, _ident, _src or ""):
+                with self.lock:
+                    self.seeded_as[vid] = _ident
             return None
         if own == "stale":
             # The holder is GONE and its unmap never reached us. Drop it only
@@ -1405,7 +1417,7 @@ class Watcher:
         return e, skey, seeded
 
     def _seat_and_record(self, v, vid, app, title, e, skey, seeded, pinned,
-                         dock_chance, _ident):
+                         dock_chance, _ident, _src=""):
         """_place_view's last phase: lay the window out among the others if
         windows are being laid out together, seat it, and record the slot."""
         outs = {o["name"]: o for o in self.place_sock.list_outputs()}
@@ -1427,7 +1439,7 @@ class Watcher:
         moved = self._seat_view(v, e, o)
         if vid in self.placed:
             with self.lock:
-                if seeded:
+                if seeded or engine.shared_ident(app, _ident, _src or ""):
                     self.seeded_as[vid] = _ident
                 else:
                     self.seeded_as.pop(vid, None)
@@ -3312,6 +3324,12 @@ class Watcher:
         # changed something, which the rate limit bounds to once a minute.
         if self._poll_sources(snap):
             snap = snapshot(cap)
+            # AND LOOK AGAIN: a window the account has just NAMED does
+            # nothing itself, so nothing else would bring the placer back to
+            # it, and one placed or refused under the shared fallback is
+            # owed its own slot (_renamed_from_seed).
+            with self.lock:
+                self.st["recheck"] = True
         # A SNAPSHOT TAKEN ACROSS A WORKSPACE SWITCH IS NOT LEARNED: its
         # workspaces may be a whole screen off (engine.stable_views), and
         # learning that is how a flip of the desk becomes a wrong slot. The

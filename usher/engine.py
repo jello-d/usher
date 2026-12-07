@@ -5198,8 +5198,16 @@ def shared_slot(e):
     exactly as the owner's app-id-only key is, and a pin on it is the user's
     real placement. The first cut of this rule took those pins away."""
     e = e or {}
-    return (bool(e.get("source")) and (e.get("title") or "") == e["source"]
-            and is_owned(e.get("app_id") or ""))
+    return shared_ident(e.get("app_id") or "", e.get("title") or "",
+                        e.get("source") or "")
+
+
+def shared_ident(app, ident, src):
+    """The same question asked of a WINDOW: is `ident` its account's shared
+    fallback, i.e. the account has not named it YET? Then anything usher
+    does with it (a placement, or a refusal because another window holds
+    that slot) is a guess the window's own name must be allowed to undo."""
+    return bool(src) and ident == src and is_owned(app)
 
 
 def pin_of(e):
@@ -6685,8 +6693,22 @@ def mux_cmd_of_saved(w):
     initial focus, and running two windows on the same box in the same
     partition is not a thing anyone does. KNOWN HOLE: telling local mux
     windows apart ACROSS partitions. Narrower than it sounds, because the work
-    partition is excluded end to end by SKIP_TITLE and never captured at all."""
-    return w.get("cmd") or MUX_RESUME
+    partition is excluded end to end by SKIP_TITLE and never captured at all.
+
+    A LATCH WITH NO RECORDED COMMAND IS STILL A LATCH: its key names the
+    target. KittyPlugin keys a latch that is still connecting (no banner,
+    so MuxPlugin does not own it yet) by its slot and records no command,
+    and falling back to `mux resume` for it brought each such latch back as
+    a LOCAL mux: dragonfly 2026-12-07, three `mux resume` windows where
+    there had been one plus two latches to unreachable hosts."""
+    if w.get("cmd"):
+        return w["cmd"]
+    k = saved_key(w)
+    if k.startswith("term:latch "):
+        t = k[len("term:latch "):]
+        if t:
+            return f"{shlex.quote(MUX_BIN)} latch {shlex.quote(t)}"
+    return MUX_RESUME
 
 
 def mux_cmd_of_live(v):

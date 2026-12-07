@@ -256,6 +256,13 @@ def _capture_out(fn, *a, **kw):
         fn(*a, **kw)
     return buf.getvalue()
 
+def mux_cmd_of_live_target(t):
+    """The command a live latch to `t` is counted under (mux_cmd_of_live),
+    spelled out so a saved row can be compared with it."""
+    import shlex
+    return f"{shlex.quote(MUX_BIN)} latch {shlex.quote(t)}"
+
+
 def _t_registry(ck):
     """the plugin registry: who claims which window, and the
     title parsers that feed it."""
@@ -5278,6 +5285,50 @@ def _t_slots(ck):
         r5._try_place(V(14))
         ck("control-a-learned-placement-records-no-seed",
            14 in r5.placed and 14 not in r5.seeded_as)
+        # A WINDOW REFUSED UNDER ITS ACCOUNT'S SHARED FALLBACK IS A GUESS
+        # TOO, and it was never placed, so `placed` cannot be what gates the
+        # re-placement (dragonfly 2026-12-07: four work Chrome windows were
+        # refused, named 24s later in settled mode, and left stacked).
+        s7 = []
+        r6 = _settled_watcher()
+        r6._seat_view = lambda v, e, o: (s7.append(v["id"]) or True)
+        r6.seeded_as[15] = "a-guess-under-another-name"
+        r6._try_place(V(15))
+        ck("a-refused-window-named-later-is-re-placed", s7 == [15])
+        # AND THE REFUSAL RECORDS IT, only for a shared fallback: an owned
+        # app, its account's name as the identity.
+        def _refused(app, src, ident):
+            x = _settled_watcher()
+            x.slot_held["held"] = 99
+            try:
+                r_ = x._claim_slot(V(16), 16, app, "t", src, {}, "held",
+                                   False, None, ident, {16, 99})
+            except Exception as _e:                        # noqa: BLE001
+                return ("RAISED", _e)
+            return r_, x.seeded_as.get(16)
+        ck("a-refusal-under-a-shared-fallback-is-owed-its-name",
+           _refused("google-chrome", "titan", "titan") == (None, "titan"))
+        ck("control-a-refusal-of-a-named-window-records-nothing",
+           _refused("google-chrome", "titan", "titan:abc") == (None, None))
+        # AND A WINDOW PLACED UNDER THE SHARED FALLBACK is owed its name the
+        # same way: the slot it took describes some other window.
+        def _seated_under(src, ident):
+            x = _settled_watcher()
+            x._seat_view = _seated(x)
+            try:
+                x._seat_and_record(V(17), 17, "google-chrome", "t",
+                                   dict(_sent), "k", False, False, False,
+                                   ident, src)
+            except Exception as _e:                        # noqa: BLE001
+                return ("RAISED", _e)
+            return 17 in x.placed, x.seeded_as.get(17)
+        ck("a-placement-under-a-shared-fallback-is-owed-its-name",
+           _seated_under("titan", "titan") == (True, "titan"))
+        ck("control-a-placement-of-a-named-window-records-nothing",
+           _seated_under("titan", "titan:abc") == (True, None))
+        ck("control-an-app-no-plugin-owns-has-no-shared-fallback",
+           _refused("zzz-unowned", "titan", "titan") == (None, None)
+           and _refused("google-chrome", "", "") == (None, None))
 
         # ---- THE LEARN GATE COVERS A WINDOW THE LEDGER REFUSED ---------
         # Several windows can share ONE store key. The ledger gives the slot
@@ -6486,6 +6537,20 @@ def _t_terminals(ck):
     ck("cmd-recorded-wins",
        mux_cmd_of_saved({"app_id": "kitty", "cmd": "X latch manifestor"})
        == "X latch manifestor")
+    # A LATCH KEYED BY KittyPlugin while it connects records no command; its
+    # key names the target, and `mux resume` would bring it back LOCAL.
+    ck("cmd-a-latch-with-no-command-is-still-a-latch",
+       mux_cmd_of_saved({"app_id": "kitty", "key": "term:latch manifold"})
+       == mux_cmd_of_live_target("manifold"))
+    ck("cmd-control-resume-key-is-resume",
+       mux_cmd_of_saved({"app_id": "kitty", "key": "term:resume"})
+       == MUX_RESUME)
+    ck("cand-two-connecting-latches-are-not-two-resumes",
+       sorted(c for c, _ in mux_candidates(
+           [_tmw(), {"app_id": "kitty", "key": "term:latch a"},
+            {"app_id": "kitty", "key": "term:latch b"}], []))
+       == sorted([MUX_RESUME, mux_cmd_of_live_target("a"),
+                  mux_cmd_of_live_target("b")]))
     ck("resume-names-no-session",
        " go " not in MUX_RESUME and MUX_RESUME.endswith(" resume"))
 
@@ -12110,6 +12175,20 @@ def _t_pins(ck):
             w4._capture_once(None)
             ck("pin-the-capture-skips-the-window-being-dragged",
                _seen == [{22}] and w4.user_placed == {21})
+            # A WINDOW ITS ACCOUNT HAS JUST NAMED DOES NOTHING ITSELF, so the
+            # refresh that named it must bring the placer back (dragonfly
+            # 2026-12-07: four windows named after place mode, never looked
+            # at again). The control: a refresh that changed nothing.
+            _rc = {}
+            for _chg in (True, False):
+                w6 = Watcher(launch=False)
+                w6._poll_sources = lambda snap, _c=_chg: _c
+                w6._held = lambda ws: set()
+                w6.st["dirty"] = True
+                w6._capture_once(None)
+                _rc[_chg] = bool(w6.st.get("recheck"))
+            ck("a-refresh-that-named-windows-asks-for-a-recheck",
+               _rc == {True: True, False: False})
         except Exception as _e:                            # noqa: BLE001
             ck("pin-the-capture-raised: %s" % _e, False)
         finally:
