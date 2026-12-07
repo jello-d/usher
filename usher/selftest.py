@@ -16763,6 +16763,51 @@ def _t_displays(ck):
                     ck("the-sweep-records-a-pinned-window-as-fixed",
                        [t["seed"] for t in w.sweep_rects.get(
                            (_mo["name"], (0, 0)), [])] == [False, False])
+                    # NEVER AROUND ITSELF: a retry in the same pass finds
+                    # the window's OWN records in its cell (dragonfly
+                    # 2026-12-07: "cascaded over 2 window(s)", both itself)
+                    def _self_rec():
+                        _seeded.clear()
+                        _k = engine.kkey(_fapp, "titan:w72")
+                        _le = {"app_id": _fapp, "title": "titan:w72",
+                               "output": "eDP-1", "panel": "",
+                               "workspace": [0, 0], "pos": [0, 1000],
+                               "size": [800, 1000], "surface": "tall",
+                               "source": "titan",
+                               "last_seen": _time.time()}
+                        w.kb, w.slot_held = {_k: _le}, {}
+                        _e = dict(_le)
+                        # the RETRY state: 72 already sits at its slot (so
+                        # its own records read back live in this cell), and
+                        # 71 is on another cell, out of the way
+                        _bv[0]["geometry"] = target_geometry(
+                            dict(_e, workspace=[1, 0]), _mo)
+                        _bv[0]["output-name"] = "eDP-1"
+                        _bv[1]["geometry"] = target_geometry(_e, _mo)
+                        _bv[1]["output-name"] = "eDP-1"
+                        w.place_sock = _Sock(_bv, [_mo])
+                        _r = {"rect": (0, 1000, 800, 1000), "vid": 72,
+                              "seed": True, "e": _e}
+                        w.sweep_rects = {(_mo["name"], (0, 0)): [
+                            dict(_r), dict(_r)]}
+                        w.placed.clear()
+                        w.redisplay_ok = set()
+                        w._placing_now = lambda: True
+                        try:
+                            w.deadline[72] = _time.time() + 100
+                            w._place_view(_bv[1])
+                        except Exception as _x:            # noqa: BLE001
+                            return ("RAISED", _x)
+                        finally:
+                            del w._placing_now
+                        return list(_seeded), [
+                            t["vid"] for t in w.sweep_rects.get(
+                                (_mo["name"], (0, 0)), [])]
+                    _sr = _self_rec()
+                    ck("a-window-is-never-laid-out-around-itself",
+                       _sr[0] == [(72, None, (0, 1000))])
+                    ck("a-re-seat-leaves-one-record-per-window",
+                       _sr[1] == [72])
                     # AND ANOTHER ACCOUNT'S WINDOW IS LAID OUT CLEAR OF ITS
                     # FRAME: the stack under 71 starts below the tab
                     _rfi2 = engine.frame_inset

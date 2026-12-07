@@ -1435,7 +1435,7 @@ class Watcher:
         # is an obstacle the others move round.
         movable = seeded or not pinned
         if movable and laying and not e.get("sticky"):
-            e = self._beside(e, o, app, title)
+            e = self._beside(e, o, app, title, vid)
         moved = self._seat_view(v, e, o)
         if vid in self.placed:
             with self.lock:
@@ -1447,6 +1447,9 @@ class Watcher:
             with self.lock:
                 self.slot_held[skey] = vid
                 if laying:
+                    # ONE RECORD PER WINDOW: a re-seat replaces its own.
+                    for _c, _ts in self.sweep_rects.items():
+                        _ts[:] = [t for t in _ts if t.get("vid") != vid]
                     self.sweep_rects.setdefault(
                         (o["name"], tuple(e.get("workspace") or ())),
                         []).append({"rect": tuple(e["pos"])
@@ -1536,7 +1539,7 @@ class Watcher:
             self.deadline[vid] = time.time() + PLACE_GRACE
         return True
 
-    def _beside(self, e, o, app, title):
+    def _beside(self, e, o, app, title, vid=None):
         """A SEED laid out around the windows already placed in its cell in
         this pass (engine.lay_out_seed: beside them, else a repack, else a
         cascade), or `e` unchanged. The region is the surface it was seeded
@@ -1545,10 +1548,17 @@ class Watcher:
         WHERE EACH RECORDED WINDOW IS NOW, not where it was placed: at a
         login windows arrive over seconds and you may move one in between,
         so each is read back live, and one that has closed or left this
-        cell is dropped."""
+        cell is dropped.
+
+        NEVER AROUND ITSELF: a window placed twice in one pass (a read-back
+        retry, a put-back) has its own earlier record here, and laying it
+        out around that moved it off its slot (dragonfly 2026-12-07: a
+        retry "cascaded over 2 window(s)", both of them itself, 48px
+        down)."""
         cell = (o["name"], tuple(e.get("workspace") or ()))
         with self.lock:
-            here = list(self.sweep_rects.get(cell, ()))
+            here = [t for t in self.sweep_rects.get(cell, ())
+                    if vid is None or t.get("vid") != vid]
         if not here:
             return e
         try:
