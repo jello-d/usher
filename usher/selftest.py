@@ -373,6 +373,26 @@ def _t_registry(ck):
         ck("kitty-mux-pending-is-unidentified", unidentified(_kv))
         ck("kitty-mux-pending-says-why",
            "mux" in (_kp.resolve(_kv).why or ""))
+        # A LATCH STILL CONNECTING names its slot already, and it must be
+        # the SAME key MuxPlugin gives once the banner lands, or one window
+        # would hold two slots (the shrink bug's shape). A latch to an
+        # unreachable host never paints a banner, so waiting for one left it
+        # unplaced for as long as it was off the network.
+        _real_latch = engine._term_latch_target
+        try:
+            engine._term_latch_target = lambda _pid: "manifold"
+            _kr = _kp.resolve(_kv)
+            ck("kitty-keys-a-connecting-latch-by-its-slot",
+               _kr.state == Resolution.READY
+               and _kr.key == "term:latch manifold")
+            ck("kitty-latch-slot-is-the-one-mux-gives-later",
+               _kr.key == engine.MuxPlugin().resolve(
+                   dict(_kv, title="s:w⠀[manifold]")).key)
+            engine._term_latch_target = lambda _pid: None
+            ck("kitty-control-a-pending-mux-with-no-latch-still-defers",
+               _kp.resolve(_kv).state == Resolution.PENDING)
+        finally:
+            engine._term_latch_target = _real_latch
     finally:
         engine._term_cwd = _real_cwd
         engine._term_mux_pending = _real_pending

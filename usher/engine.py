@@ -3704,6 +3704,19 @@ class KittyPlugin(WindowPlugin):
                 "a stored entry's pid is long dead, so its cwd can never be "
                 "read; replay uses the key recorded at capture instead")
         if _term_mux_pending(v["pid"]):
+            # A LATCH NAMES ITS SLOT BEFORE IT CONNECTS: `mux-latch <target>`
+            # is in this window's tree from the moment it starts, and that
+            # target is exactly what MuxPlugin keys on once the banner
+            # arrives (_mux_slot(_term_latch_target)), so this is the same
+            # answer, earlier, rather than a guess. Waiting for the banner
+            # instead left a latch to an UNREACHABLE host unplaced for as
+            # long as it could not connect (dragonfly 2026-12-07, docked off
+            # the home network: both latch windows sat stacked at the
+            # cascade). A wrapped `mux resume` names no target and attaches
+            # locally within a second, so it still waits.
+            target = _term_latch_target(v["pid"])
+            if target:
+                return Resolution.ready(_mux_slot(target))
             return Resolution.pending(
                 "a mux command is still starting in this window, so its real "
                 "identity is a terminal slot, not this cwd")
