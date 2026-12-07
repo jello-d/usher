@@ -12028,9 +12028,73 @@ def _t_pins(ck):
                       "view": {"id": 5, "app-id": "y"}})
         ck("pin-each-grab-holds-the-window-focused-when-it-began",
            5 in w2.user_placed and w2.grab_vid == 5)
-        _src = inspect.getsource(Watcher._capture_once)
-        ck("the-capture-pins-what-the-user-placed",
-           "pin=set(self.user_placed)" in _src)
+        # A DRAG ACROSS MONITORS runs two instances of `move`, one per
+        # output, and they switch off at the drop in no promised order. The
+        # drop's geometry must still be the user's, and nothing may be
+        # pinned while the drag is live, since a drag does not move the
+        # window until it is dropped (dragonfly 2026-12-07).
+        w3 = Watcher(launch=False)
+        w3._on_event({"event": "view-focused", "view": {"id": 21}})
+        w3._on_event({"event": "plugin-activation-state-changed",
+                      "plugin": "move", "state": True, "output": 1})
+        w3._on_event({"event": "view-focused", "view": None})
+        w3._on_event({"event": "view-geometry-changed",
+                      "view": {"id": 21, "app-id": "x"}})
+        w3._on_event({"event": "plugin-activation-state-changed",
+                      "plugin": "move", "state": True, "output": 2})
+        with w3.lock:
+            _mid = w3._pin_now()
+        ck("pin-nothing-while-the-drag-is-live",
+           21 in w3.user_placed and 21 not in _mid)
+        w3.user_placed.clear()
+        w3.st["dirty"] = False
+        w3._on_event({"event": "plugin-activation-state-changed",
+                      "plugin": "move", "state": False, "output": 1})
+        w3._on_event({"event": "view-geometry-changed",
+                      "view": {"id": 21, "app-id": "x"}})
+        ck("pin-a-cross-monitor-drop-is-the-user",
+           21 in w3.user_placed)
+        # A capture may run between the drop and the end of the grab, and
+        # pin nothing; the end of the grab must then ask for another.
+        w3.st["dirty"] = False
+        w3._on_event({"event": "plugin-activation-state-changed",
+                      "plugin": "move", "state": False, "output": 2})
+        with w3.lock:
+            _after = w3._pin_now()
+        ck("pin-the-drop-once-the-drag-ends",
+           21 in _after and w3.grab_vid is None)
+        ck("pin-the-end-of-a-drag-asks-for-a-capture",
+           w3.st["dirty"] is True)
+        # AND THE CAPTURE PINS WHAT _pin_now SAYS, keeping the claim of a
+        # window still being dragged for the pass after the drop.
+        _rsnap, _rlearn = _wm.snapshot, _wm.learn
+        _rsk, _rper = _wm.save_knowledge, _wm.persist
+        _seen = []
+
+        def _lrn(*a, **k):
+            _seen.append(set(k["pin"]))
+            k["assigned"].update({21: "a\0x", 22: "a\0y"})
+        try:
+            _wm.snapshot = lambda sock: {"windows": [], "outputs": [],
+                                         "time": 1}
+            _wm.learn = _lrn
+            _wm.save_knowledge = lambda kb, p: None
+            _wm.persist = lambda snap, roll=True: None
+            w4 = Watcher(launch=False)
+            w4._poll_sources = lambda snap: False
+            w4._held = lambda ws: set()
+            w4.user_placed = {21, 22}
+            w4.grabbing = {("move", 1)}
+            w4.grab_vid = 21
+            w4.st["dirty"] = True
+            w4._capture_once(None)
+            ck("pin-the-capture-skips-the-window-being-dragged",
+               _seen == [{22}] and w4.user_placed == {21})
+        except Exception as _e:                            # noqa: BLE001
+            ck("pin-the-capture-raised: %s" % _e, False)
+        finally:
+            _wm.snapshot, _wm.learn = _rsnap, _rlearn
+            _wm.save_knowledge, _wm.persist = _rsk, _rper
     finally:
         _wm.logline = _rl
 

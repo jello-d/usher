@@ -1443,6 +1443,27 @@ class Watcher:
                                     "e": e})
         return moved
 
+    def _user_grab(self):
+        """Is the user moving or resizing a window right now, on any
+        output?"""
+        return any(n in USER_PLACE_PLUGINS for n, _o in self.grabbing)
+
+    def _pin_now(self):
+        """The windows whose next learned entry is PINNED: what the user
+        placed, LESS a window they are still dragging. Call with the lock
+        held.
+
+        A DRAG DOES NOT MOVE THE WINDOW: wayfire translates it with a
+        transformer and leaves its geometry where the drag began until the
+        drop (the move plugin says so in as many words). So a capture during
+        a drag sees the rect the window LEFT, and pinning that pinned every
+        cross-monitor drag at its starting place (dragonfly 2026-12-07: five
+        windows dragged to DP-9 pinned back on eDP-1)."""
+        pin = set(self.user_placed)
+        if self.grab_vid is not None and self._user_grab():
+            pin.discard(self.grab_vid)
+        return pin
+
     def _note_user_placement(self, v, snapped=False):
         """The user moved, resized or snapped this window: PIN it at the
         next learn, and stop every placement of ours that could still act
@@ -3315,13 +3336,14 @@ class Watcher:
         with self.lock:
             roll = self.st["layout"]
             assigned = {}
+            pin = self._pin_now()
             learn(self.kb, self.groups, snap["windows"], snap["time"], hold,
                   seen=self.seen_terms, outputs=snap["outputs"],
                   refused=refused, ledger=dict(self.slot_held),
-                  assigned=assigned, pin=set(self.user_placed))
-            # PINNED ONLY ONCE WRITTEN: a held window keeps its claim on the
-            # pin until a pass actually learns it.
-            self.user_placed -= set(assigned)
+                  assigned=assigned, pin=pin)
+            # PINNED ONLY ONCE WRITTEN: a held window, or one still being
+            # dragged, keeps its claim on the pin until a pass pins it.
+            self.user_placed -= set(assigned) & pin
             # MERGED, NOT REPLACED: a window held out of this pass keeps the
             # key it was learned under before. Dropped only on unmap and at a
             # desk change, which is when the map is handed to left_keys.
@@ -3470,15 +3492,26 @@ class Watcher:
         ev = msg.get("event", "")
         v = msg.get("view", {}) or {}
         if ev == "plugin-activation-state-changed":
-            name = msg.get("plugin") or ""
+            # PER OUTPUT, NOT PER NAME: `move` is one instance per output,
+            # and a drag across monitors activates the target's instance
+            # while the origin's is still active. Each then switches off at
+            # the drop in no promised order, so tracking the name alone ended
+            # the grab BEFORE the drop's geometry arrived and the user's drop
+            # was never pinned (dragonfly 2026-12-07, every cross-monitor
+            # drag of the morning).
+            g = (msg.get("plugin") or "", msg.get("output"))
             if msg.get("state"):
-                if name in USER_PLACE_PLUGINS and \
-                        not self.grabbing & USER_PLACE_PLUGINS:
+                if g[0] in USER_PLACE_PLUGINS and not self._user_grab():
                     self.grab_vid = self.focused
-                self.grabbing.add(name)
+                self.grabbing.add(g)
             else:
-                self.grabbing.discard(name)
-                if not self.grabbing & USER_PLACE_PLUGINS:
+                self.grabbing.discard(g)
+                if not self._user_grab():
+                    # THE DROP IS WHAT IS PINNED, so a capture must follow
+                    # it: the capture that ran during the drag pinned
+                    # nothing (see _pin_now).
+                    if self.grab_vid in self.user_placed:
+                        self.st["dirty"] = True
                     self.grab_vid = None
         if ev == "view-focused":
             self.focused = v.get("id")
@@ -3488,7 +3521,7 @@ class Watcher:
             self._note_focus(v)
         if v.get("id") is not None and (
                 (ev == "view-geometry-changed"
-                 and self.grabbing & USER_PLACE_PLUGINS
+                 and self._user_grab()
                  and v["id"] == self.grab_vid)
                 or ev == "view-tiled"):
             self._note_user_placement(v, snapped=(ev == "view-tiled"))
