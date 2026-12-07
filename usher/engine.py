@@ -11064,14 +11064,21 @@ START_FLOOR = float(os.environ.get("USHER_START_FLOOR", 30))   # 30 s
 # a p90 of 2s, with a largest real gap of 4-5s (Chrome's own profile stagger
 # is 4s, USHER_CHROME_STAGGER). The only larger gaps in either log, 20s and
 # 65s, were the human opening terminals a minute after login, which is the
-# opposite of a storm. So 15s is three times the widest real gap.
+# opposite of a storm. So 15s was three times the widest real gap.
 #
-# DELIBERATELY NOT DERIVED FROM START_FLOOR, though it is half of it today.
+# RAISED TO 25s (2026-12-07) BY ANOTHER ACCOUNT'S BROWSER. On dragonfly the
+# work account's Chrome maps its windows well after that account resumes,
+# and a login there measured a REAL 17s gap between arrivals, which 15s
+# missed. Across nine starts, 90% of gaps were 21s or less, and every larger
+# one was not an arrival (a put-back, a late naming, a compositor restart).
+# 25s clears the 17s gap with 8s to spare; widen it only on a measured gap.
+#
+# DELIBERATELY NOT DERIVED FROM START_FLOOR.
 # They answer different questions from different bases, a preference against a
 # spawn rate, and a derived knob stops being a knob: this one is public,
 # documented and pinned, and the choice is between deleting it or inventing
 # "set it to override the derivation", which is worse than either.
-IDLE_SETTLE = float(os.environ.get("USHER_IDLE_SETTLE", 15))   # 15 s quiet
+IDLE_SETTLE = float(os.environ.get("USHER_IDLE_SETTLE", 25))   # 25 s quiet
 PLACE_CAP = float(os.environ.get("USHER_PLACE_CAP", 180))      # 3 min cap
 
 # Runtime seams (ephemeral, like the singleton lock): the kick writes ARM_FILE,
