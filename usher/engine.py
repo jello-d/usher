@@ -5172,9 +5172,29 @@ def pin_record(e, when):
     return dict({k: e[k] for k in PIN_FIELDS if k in e}, when=when)
 
 
+def shared_slot(e):
+    """Is `e` an account's SHARED fallback slot: keyed by its source name
+    alone, so any of that account's windows with no per-window identity
+    matches it? PURE. Indexed siblings keep the bare identity as their
+    key-title, so they answer the same."""
+    e = e or {}
+    return bool(e.get("source")) and (e.get("title") or "") == e["source"]
+
+
 def pin_of(e):
     """The entry's pin, or None. An unreadable one is no pin: placement
-    then falls back to the layout, the cheap direction."""
+    then falls back to the layout, the cheap direction.
+
+    A SHARED SLOT HAS NO PIN. It names no one window, so a pin on it would
+    put WHICHEVER unnamed window of that account turned up next where the
+    user had dragged a different one, ahead of the surface map. Measured on
+    dragonfly 2026-12-07: a work Chrome window dragged while its account
+    could not yet name it pinned the shared slot, and the dry run then sent
+    an unrelated unnamed window to that surface. Read here as well as never
+    written (carry_pin), so a store from before this carries no such pin
+    into placement."""
+    if shared_slot(e):
+        return None
     p = (e or {}).get("pinned")
     if not isinstance(p, dict):
         return None
@@ -5201,8 +5221,13 @@ def carry_pin(new, old, pin_now, when):
     """Give a freshly learned entry its pin: a new one when the user just
     placed this window (`pin_now`), else the one its key already had. PURE
     apart from `new`, which it fills. A capture REWRITES every entry from
-    the live window, so without this every pin would last one pass."""
-    if pin_now:
+    the live window, so without this every pin would last one pass.
+
+    NEVER ON A SHARED SLOT (see pin_of): the claim is left unspent, so the
+    window is pinned under its own key once its account names it."""
+    if shared_slot(new):
+        new.pop("pinned", None)
+    elif pin_now:
         new["pinned"] = pin_record(new, when)
     elif pin_of(old):
         new["pinned"] = old["pinned"]

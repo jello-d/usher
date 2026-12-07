@@ -12095,6 +12095,49 @@ def _t_pins(ck):
         finally:
             _wm.snapshot, _wm.learn = _rsnap, _rlearn
             _wm.save_knowledge, _wm.persist = _rsk, _rper
+        # A SHARED SLOT TAKES NO PIN, and the claim waits for the window's
+        # account to name it (dragonfly 2026-12-07: a pin on an account's
+        # fallback slot sent an unrelated unnamed window to that surface).
+        _sh = {"source": "titan", "title": "titan", "output": "o",
+               "pos": [1, 2], "size": [3, 4],
+               "pinned": {"output": "o", "pos": [1, 2], "size": [3, 4]}}
+        _pw = dict(_sh, title="titan:abc")
+        ck("shared-slot-is-the-source-alone-key",
+           engine.shared_slot(_sh) and not engine.shared_slot(_pw)
+           and not engine.shared_slot({"title": "titan"}))
+        ck("shared-slot-has-no-pin",
+           engine.pin_of(_sh) is None and engine.pin_of(_pw) is not None)
+        _new = engine.carry_pin(dict(_sh, pinned=None), _sh, True, 5)
+        _ctl = engine.carry_pin(dict(_pw, pinned=None), _pw, True, 5)
+        ck("shared-slot-is-never-pinned-or-carried",
+           "pinned" not in _new and engine.pin_of(_ctl) is not None)
+
+        def _lrn2(kb, *a, **k):
+            k["assigned"].update({31: "g\0titan", 32: "g\0titan:abc"})
+            kb["g\0titan"] = dict(_sh)
+            kb["g\0titan:abc"] = dict(_pw)
+        try:
+            _wm.snapshot = lambda sock: {"windows": [], "outputs": [],
+                                         "time": 1}
+            _wm.learn = _lrn2
+            _wm.save_knowledge = lambda kb, p: None
+            _wm.persist = lambda snap, roll=True: None
+            w5 = Watcher(launch=False)
+            w5._poll_sources = lambda snap: False
+            w5._held = lambda ws: set()
+            w5.user_placed = {31, 32}
+            w5.st["dirty"] = True
+            w5._capture_once(None)
+            ck("pin-a-shared-slot-keeps-the-claim-for-its-own-key",
+               w5.user_placed == {31})
+            w5._on_event({"event": "view-unmapped", "view": {"id": 31}})
+            ck("pin-a-claim-ends-when-the-window-closes",
+               31 not in w5.user_placed)
+        except Exception as _e:                            # noqa: BLE001
+            ck("pin-shared-capture-raised: %s" % _e, False)
+        finally:
+            _wm.snapshot, _wm.learn = _rsnap, _rlearn
+            _wm.save_knowledge, _wm.persist = _rsk, _rper
     finally:
         _wm.logline = _rl
 

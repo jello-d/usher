@@ -3343,7 +3343,11 @@ class Watcher:
                   assigned=assigned, pin=pin)
             # PINNED ONLY ONCE WRITTEN: a held window, or one still being
             # dragged, keeps its claim on the pin until a pass pins it.
-            self.user_placed -= set(assigned) & pin
+            # AND NOT INTO A SHARED SLOT, which takes no pin (engine.pin_of):
+            # the claim waits until the window's account names it.
+            self.user_placed -= {
+                vid for vid, k in assigned.items()
+                if vid in pin and not engine.shared_slot(self.kb.get(k))}
             # MERGED, NOT REPLACED: a window held out of this pass keeps the
             # key it was learned under before. Dropped only on unmap and at a
             # desk change, which is when the map is handed to left_keys.
@@ -3561,6 +3565,7 @@ class Watcher:
                            if _vid == v["id"]]:
                     self.slot_held.pop(_k, None)
                 self.learned.pop(v["id"], None)
+                self.user_placed.discard(v["id"])
                 self.seeded_as.pop(v["id"], None)
                 self.left_keys.pop(v["id"], None)
                 self.guard.pop(v["id"], None)
