@@ -2364,7 +2364,7 @@ class Watcher:
             return 0
         if bad or not m:
             return 0
-        n = engine.follow_pins(self.kb, m)
+        n = engine.follow_pins(self.kb, m, engine.panel_map())
         if n:
             self.st["dirty"] = True
             logline(f"{why}: {n} pin(s) moved with their surface")

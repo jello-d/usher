@@ -15073,6 +15073,28 @@ def _t_displays(ck):
     ck("a-window-whose-centre-is-off-the-grid-does-not-fit",
        not engine.cell_fits({"output": "DP-7", "workspace": [-1, 0],
                              "pos": [100, 968], "size": [1079, 666]}, _gg))
+    # A RENAMED CONNECTOR IS THE SAME MONITOR (dragonfly 2026-12-08): a slot
+    # learned on DP-7 lives on the monitor called DP-11 after a re-dock, and
+    # the caller hands the output it resolved BY PANEL. Asked by the stored
+    # name every external slot read as off the grid. The control is the
+    # same slot with no panel map, where nothing can say it is that monitor.
+    _g11 = {"DP-11": dict(_gg["DP-7"], name="DP-11")}
+    _ren = {"output": "DP-7", "panel": "P7", "workspace": [1, 0],
+            "pos": [100, 100], "size": [800, 600]}
+    _pmr = engine.panel_map
+    try:
+        engine.panel_map = lambda *_a, **_k: {"DP-11": "P7"}
+        _fits_ren = engine.cell_fits(_ren, _g11)
+        _clamp_ren = engine.clamp_cell(dict(_ren, workspace=[5, 0]), _g11)
+        engine.panel_map = lambda *_a, **_k: {}
+        _fits_noid = engine.cell_fits(_ren, _g11)
+    finally:
+        engine.panel_map = _pmr
+    ck("a-slot-on-a-renamed-connector-fits-by-panel", _fits_ren)
+    ck("a-renamed-slot-is-clamped-by-panel",
+       _clamp_ren.get("workspace") == [1, 0])
+    ck("control-a-renamed-slot-with-no-panel-map-is-not-found",
+       not _fits_noid)
     # NO GRID REPORTED CONCLUDES NOTHING, the fail-safe direction this file
     # takes everywhere else (recorded_window_ids, seen_terms, panel_map).
     ck("no-grid-reported-concludes-nothing",
@@ -16161,6 +16183,27 @@ def _t_displays(ck):
         ck("a-pin-into-a-smaller-surface-is-laid-out-inside-it",
            _fs is not None and _fs["output"] == "DP-2"
            and _fs["size"][0] <= 400 and _fs["size"][1] <= 200)
+        # A PIN ON A RENAMED CONNECTOR HAS NOT DRIFTED (dragonfly
+        # 2026-12-08: eight pins "moved" at one dock, each rewritten with its
+        # panel cleared). Learned on DP-9, its surface now named on DP-11,
+        # and the panel says they are one monitor. The control is the same
+        # pin with no panel map, which still follows.
+        _sR = {"ref": dict(_sA["ref"], output="DP-11")}
+        _pr = dict(_pin, output="DP-9", panel="P9")
+        ck("a-pin-on-a-renamed-connector-stays",
+           engine.follow_pin(_pr, _sR, {"DP-11": "P9"}) is None)
+        _fq = engine.follow_pin(_pr, _sR)
+        ck("control-a-pin-with-no-panel-map-follows-the-name",
+           _fq is not None and _fq["output"] == "DP-11")
+        _fk = engine.follow_pin(_pin, _sC, {"DP-1": "P1"})
+        ck("a-pin-that-follows-keeps-a-panel",
+           _fk is not None and _fk["panel"] == "P1")
+        _kbr = {"r\0": dict(_in_ref, pinned=dict(_pr))}
+        ck("follow-pins-hands-the-panels-on",
+           engine.follow_pins(_kbr, _sR, {"DP-11": "P9"}) == 0
+           and _kbr["r\0"]["pinned"]["output"] == "DP-9")
+        ck("the-daemon-follows-pins-with-the-panel-map",
+           "panel_map()" in inspect.getsource(Watcher._follow_pins))
         _kbp = {"a\0": dict(_in_ref, pinned=dict(_pin)),
                 "b\0": dict(_in_ref),
                 "c\0": dict(_in_ref, pinned=dict(_pin, surface="gone"))}

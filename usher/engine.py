@@ -862,8 +862,15 @@ def cell_fits(slot, outputs):
     the window is stranded where no workspace navigation reaches it. Worse,
     `place_of` reads that position back correctly and `placement_landed`
     returns True, so the read-back CONFIRMS the stranding and the next capture
-    re-learns the same slot: permanently wrong, and silent."""
-    o = outputs.get(slot.get("output"))
+    re-learns the same slot: permanently wrong, and silent.
+
+    THE OUTPUT IS RESOLVED BY PANEL, through entry_output, as placement
+    resolves it. A slot learned on DP-7 names the monitor that is DP-11
+    after a re-dock (dragonfly 2026-12-08: both externals renamed), so a
+    lookup by the stored NAME found nothing and refused every slot on an
+    external monitor as off the grid, while the caller had already found
+    the right output for it."""
+    o = entry_output(slot, outputs)
     if not o:
         return False
     if slot.get("sticky"):
@@ -888,8 +895,9 @@ def cell_fits(slot, outputs):
 def clamp_cell(slot, outputs):
     """`slot` with its workspace cell brought inside its output's live grid.
     PURE; the slot itself unless something changed. A grid the compositor
-    does not report concludes nothing, as in cell_fits."""
-    o = outputs.get(slot.get("output"))
+    does not report concludes nothing, as in cell_fits. The output is
+    resolved by panel, as there."""
+    o = entry_output(slot, outputs)
     ws = (o or {}).get("workspace") or {}
     gw, gh = int(ws.get("grid_width") or 0), int(ws.get("grid_height") or 0)
     if gw <= 0 or gh <= 0:
@@ -965,16 +973,36 @@ def slot_drifted(e, surfaces, output=None):
     return surface_of(e, surfaces) != name
 
 
-def follow_pin(p, surfaces):
+def panel_output(e, panels):
+    """The connector entry `e`'s recorded PANEL is attached to now, from a
+    {connector: panel-id} map, or None when the entry has no panel or the
+    map does not name it. PURE; entry_output's panel half for code holding
+    no live outputs (a store's pins, moved at a map change)."""
+    pan = (e or {}).get("panel")
+    if not pan:
+        return None
+    return next((n for n, pid in sorted((panels or {}).items())
+                 if pid == pan), None)
+
+
+def follow_pin(p, surfaces, panels=None):
     """The pin `p` moved to where its surface is NOW, or None when it need
     not move. PURE.
+
+    THE PIN'S MONITOR IS ITS PANEL, from `panels` ({connector: panel-id})
+    when given, as placement resolves it: a pin learned on DP-9 is on the
+    monitor called DP-11 after a re-dock, which is not a drift. Asked by
+    the stored NAME, every pin on an external monitor read as moved at the
+    first dock whose connectors were renamed (dragonfly 2026-12-08: eight
+    at once), and each was rewritten with its panel cleared, so the next
+    rename moved them all again.
 
     EXACT WHEN THE SURFACE KEPT ITS SIZE, which a re-laid-out map usually
     does (a surface moved to another cell): the window keeps its offset
     inside the surface to the pixel, overhang included, so a window the user
     put snug in a corner stays snug in that corner. Otherwise it is laid
     out the way a seed is (surface_seed), from the same name and fraction."""
-    if not slot_drifted(p, surfaces):
+    if not slot_drifted(p, surfaces, panel_output(p, panels)):
         return None
     name = p.get("surface") or ""
     s = (surfaces or {}).get(name)
@@ -994,12 +1022,12 @@ def follow_pin(p, surfaces):
             return None
         moved = dict(p, pos=seed["pos"], size=seed["size"])
     moved.update(output=s["output"], workspace=list(s["workspace"]),
-                 panel="", surface=name)
+                 panel=(panels or {}).get(s["output"], ""), surface=name)
     moved["surface_frac"] = surface_frac(moved, s)
     return moved
 
 
-def follow_pins(kb, surfaces):
+def follow_pins(kb, surfaces, panels=None):
     """Move every pin in `kb` whose surface the map has moved, in place, and
     return how many moved. Run at a map change and when a store is loaded,
     so a pin follows its surface whether or not the daemon was there to see
@@ -1009,7 +1037,7 @@ def follow_pins(kb, surfaces):
         p = pin_of(e)
         if not p:
             continue
-        q = follow_pin(p, surfaces)
+        q = follow_pin(p, surfaces, panels)
         if q:
             e["pinned"] = q
             n += 1
