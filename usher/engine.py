@@ -11175,11 +11175,12 @@ FOCUS_KEEP = 16
 
 
 def focus_point(v, sizes):
-    """(connector, fx, fy) for a view: the output it is on and its centre as
-    a fraction of that output (0..1), enough to tell the top of a split
-    panel from its bottom. None when it is on no output we know the size
-    of, which covers a parked view: it reads `null`, and no output is named
-    that. PURE.
+    """(connector, fx, fy, view) for a view: the output it is on, its centre
+    as a fraction of that output (0..1), enough to tell the top of a split
+    panel from its bottom, and its view id, so the window itself can be
+    focused again after a re-place (hwdp U8). None when it is on no output
+    we know the size of, which covers a parked view: it reads `null`, and no
+    output is named that. PURE.
 
     A VIEW'S GEOMETRY IS OUTPUT-LOCAL, relative to the workspace on show,
     and a focused window is on the workspace on show, so its centre lies
@@ -11194,8 +11195,11 @@ def focus_point(v, sizes):
 
     def frac(a):
         return round(min(1.0, max(0.0, a)), 4)
+    vid = v.get("id")
     return (out, frac((g["x"] + g["width"] / 2) / wh[0]),
-            frac((g["y"] + g["height"] / 2) / wh[1]))
+            frac((g["y"] + g["height"] / 2) / wh[1]),
+            vid if isinstance(vid, int) and not isinstance(vid, bool)
+            else None)
 
 
 def focus_before(records, at, settle=FOCUS_SETTLE):
@@ -11226,13 +11230,16 @@ def publish_focus(point, serial):
             return
         write_json(FOCUS_FILE, json.dumps(
             {"connector": point[0], "fx": point[1], "fy": point[2],
-             "serial": int(serial)}))
+             "serial": int(serial),
+             "view": point[3] if len(point) > 3 else None}))
     except OSError as e:
         logline(f"focus publish failed: {e}")
 
 
 def read_focus(path=None):
-    """(connector, fx, fy, serial) as published, or None."""
+    """(connector, fx, fy, serial, view) as published, or None. `view` is
+    the focused window's id, or None when none was recorded (an answer from
+    before it was, or a window with no id)."""
     d = json_object(path or FOCUS_FILE)
     if not d:
         return None
@@ -11243,18 +11250,43 @@ def read_focus(path=None):
             or not all(isinstance(x, (int, float)) and not isinstance(x, bool)
                        and 0 <= x <= 1 for x in (fx, fy))):
         return None
-    return c, float(fx), float(fy), s
+    vw = d.get("view")
+    if isinstance(vw, bool) or not isinstance(vw, int):
+        vw = None
+    return c, float(fx), float(fy), s, vw
 
 
 def do_last_focus():
     """`usher-mgr last-focus`: where focus was just before the latest
-    display change, as `CONNECTOR FX FY SERIAL`. Exit 1, printing nothing,
-    when there is no answer."""
+    display change, as `CONNECTOR FX FY SERIAL VIEW`. VIEW is the focused
+    window's compositor view id, or `-` when none was recorded; it is LAST
+    so a reader of the first four keeps its positions (hwdp U8). Exit 1,
+    printing nothing, when there is no answer."""
     f = read_focus()
     if f is None:
         return EXIT_FAIL
-    print(f"{f[0]} {f[1]:.4f} {f[2]:.4f} {f[3]}")
+    print(f"{f[0]} {f[1]:.4f} {f[2]:.4f} {f[3]} "
+          f"{'-' if f[4] is None else f[4]}")
     return EXIT_OK
+
+
+def focus_shown(v, sizes):
+    """Is live view `v` somewhere the person can see it: mapped, not
+    minimized, on an output we know, with its centre inside that output?
+    PURE. A view's geometry is relative to the workspace ON SHOW, so a
+    centre inside the output means the window is on the shown workspace;
+    one placed onto another cell lies outside it. Used before giving focus
+    back after a re-place, which must not switch the person's workspace."""
+    if not v or v.get("minimized") or v.get("mapped") is False:
+        return False
+    out = v.get("output-name")
+    g = v.get("geometry") or {}
+    wh = (sizes or {}).get(out)
+    if (not out or not wh or not all(isinstance(g.get(k), (int, float))
+                                     for k in ("x", "y", "width", "height"))):
+        return False
+    cx, cy = g["x"] + g["width"] / 2, g["y"] + g["height"] / 2
+    return 0 <= cx < wh[0] and 0 <= cy < wh[1]
 
 
 LOG_CAP = 256 * 1024   # rotate watch.log past this; bounds it to ~2x LOG_CAP

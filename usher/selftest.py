@@ -17527,17 +17527,22 @@ def _t_focus(ck):
     # bottom half of a split portrait from its top.
     ck("focus-point-is-the-centre-as-a-fraction",
        engine.focus_point(V(1, "DP-9", 80, 2000, 2000, 1600), S)
-       == ("DP-9", round(1080 / 2160, 4), round(2800 / 3840, 4)))
+       == ("DP-9", round(1080 / 2160, 4), round(2800 / 3840, 4), 1))
     ck("focus-point-clamps-an-overhang",
-       engine.focus_point(V(1, "eDP-1", 2800, -900, 400, 400), S)[1:]
+       engine.focus_point(V(1, "eDP-1", 2800, -900, 400, 400), S)[1:3]
        == (1.0, 0.0))
+    # AND THE VIEW ITSELF, so the window can be focused again (hwdp U8)
+    ck("focus-point-names-the-view-or-none",
+       engine.focus_point(V(42, "DP-9", 0, 0, 9, 9), S)[3] == 42
+       and engine.focus_point(V(True, "DP-9", 0, 0, 9, 9), S)[3] is None
+       and engine.focus_point(V(None, "DP-9", 0, 0, 9, 9), S)[3] is None)
     ck("focus-point-of-a-parked-or-unknown-output-is-none",
        engine.focus_point(V(1, "null", 0, 0, 9, 9), S) is None
        and engine.focus_point(V(1, "HDMI-A-1", 0, 0, 9, 9), S) is None
        and engine.focus_point({"id": 1, "output-name": "DP-9"}, S) is None)
     # BEFORE, NOT LATEST: the compositor's reassignment to the surviving
     # panel may arrive just ahead of the output event.
-    _a, _b = ("DP-9", 0.5, 0.75), ("eDP-1", 0.5, 0.5)
+    _a, _b = ("DP-9", 0.5, 0.75, 5), ("eDP-1", 0.5, 0.5, 7)
     ck("focus-before-skips-a-reassignment-just-before-the-change",
        engine.focus_before([(90.0, _a), (99.8, _b)], 100.0) == _a)
     ck("focus-before-takes-the-newest-settled-record",
@@ -17550,12 +17555,38 @@ def _t_focus(ck):
     # PUBLISHED, READ, AND CLEARED when there is no answer, so a reader
     # cannot be handed one from an earlier change.
     engine.publish_focus(_a, 1234)
-    ck("focus-round-trips", engine.read_focus() == ("DP-9", 0.5, 0.75, 1234))
+    ck("focus-round-trips",
+       engine.read_focus() == ("DP-9", 0.5, 0.75, 1234, 5))
     _o = io.StringIO()
     with contextlib.redirect_stdout(_o):
         _rc = engine.do_last_focus()
     ck("last-focus-prints-the-contract-line",
-       _rc == engine.EXIT_OK and _o.getvalue() == "DP-9 0.5000 0.7500 1234\n")
+       _rc == engine.EXIT_OK
+       and _o.getvalue() == "DP-9 0.5000 0.7500 1234 5\n")
+    # AN ANSWER WITH NO VIEW (written before the field existed, or a bool
+    # where an id belongs) keeps its first four fields and prints `-`.
+    for _nv in ({"connector": "DP-9", "fx": 0.5, "fy": 0.75, "serial": 9},
+                {"connector": "DP-9", "fx": 0.5, "fy": 0.75, "serial": 9,
+                 "view": True}):
+        engine.write_json(engine.FOCUS_FILE, json.dumps(_nv))
+        _o = io.StringIO()
+        with contextlib.redirect_stdout(_o):
+            _rc = engine.do_last_focus()
+        ck(f"last-focus-with-no-view-prints-a-dash-{len(_nv)}",
+           _rc == engine.EXIT_OK
+           and _o.getvalue() == "DP-9 0.5000 0.7500 9 -\n")
+    # ON SHOW: centre inside its output (geometry is relative to the
+    # workspace on show); another cell, minimized, unmapped, unknown: no.
+    ck("focus-shown-reads-the-workspace-on-show",
+       engine.focus_shown(V(1, "DP-9", 80, 2000, 2000, 1600), S)
+       and not engine.focus_shown(V(1, "DP-9", 2240, 2000, 2000, 1600), S)
+       and not engine.focus_shown(V(1, "DP-9", 80, -3000, 2000, 1600), S)
+       and not engine.focus_shown(dict(V(1, "DP-9", 0, 0, 9, 9),
+                                       minimized=True), S)
+       and not engine.focus_shown(dict(V(1, "DP-9", 0, 0, 9, 9),
+                                       mapped=False), S)
+       and not engine.focus_shown(V(1, "HDMI-A-1", 0, 0, 9, 9), S)
+       and not engine.focus_shown(None, S))
     engine.publish_focus(None, 1235)
     _o = io.StringIO()
     with contextlib.redirect_stdout(_o):
@@ -17586,8 +17617,8 @@ def _t_focus(ck):
                      "view": V(6, "eDP-1", 0, 0, 100, 100)})
         ck("focus-events-are-recorded-and-the-focused-view-followed",
            [p for _t, p in w.focus_log]
-           == [("DP-9", 0.5, round(900 / 3840, 4)),
-               ("DP-9", 0.5, round(2800 / 3840, 4))])
+           == [("DP-9", 0.5, round(900 / 3840, 4), 5),
+               ("DP-9", 0.5, round(2800 / 3840, 4), 5)])
         # age the records, then let the compositor reassign focus to the
         # laptop just before the output event, as an undock can
         w.focus_log = [(t - 30.0, p) for t, p in w.focus_log]
@@ -17603,6 +17634,10 @@ def _t_focus(ck):
         w._on_event({"event": "output-removed", "output": {"name": "DP-7"}})
         ck("a-change-in-progress-does-not-replace-the-answer",
            engine.read_focus() == _f1)
+        ck("an-undock-freezes-the-view-it-will-give-focus-back",
+           _f1 is not None and _f1[4] == 5
+           and (w.focus_frozen or (None,))[0] == 5)
+        _focus_back_cells(ck, w, V, S)
     finally:
         _wmod.logline = _rlog
         w.transition_until = 0.0
@@ -17610,6 +17645,88 @@ def _t_focus(ck):
             os.remove(engine.FOCUS_FILE)
     ck("last-focus-is-a-service-verb",
        cli.VERBS.get("last-focus", ("",))[0] == "mgr")
+
+
+def _focus_back_cells(ck, w, V, S):
+    """THE FOCUS-BACK after a display-change re-place (hwdp U8): ONCE, at
+    the END, only onto a window still there and on show."""
+    class _FS:
+        def __init__(self, views):
+            self.views, self.focused = views, []
+
+        def list_views(self, **k):
+            return list(self.views)
+
+        def set_focus(self, vid):
+            self.focused.append(vid)
+    _ps = w.place_sock
+    try:
+        # armed from the frozen view, and the freeze is used up
+        w.focused = 7
+        w._owe_focus()
+        ck("focus-back-is-owed-to-the-frozen-view",
+           (w.focus_owed or {}).get("vid") == 5 and w.focus_frozen is None)
+        w.place_sock = _FS([V(5, "DP-9", 80, 2000, 2000, 1600)])
+        # WHILE THE RE-PLACE IS STILL WORKING, NOTHING
+        w.pending = {9: {"v": {"id": 9}, "due": 0}}
+        w._give_focus_back()
+        w.pending = {}
+        w.verify = {9: {"tp": True, "due": 0}}
+        w._give_focus_back()
+        ck("focus-back-waits-for-the-re-place",
+           w.place_sock.focused == [] and w.focus_owed is not None)
+        # a late size watch is NOT waited for
+        w.verify = {9: {"tp": True, "late": True, "until": 9e12}}
+        w._give_focus_back()
+        w._give_focus_back()
+        ck("focus-back-focuses-once-when-the-re-place-is-done",
+           w.place_sock.focused == [5] and w.focus_owed is None)
+        w.verify = {}
+        # NOT ON SHOW: left alone, never a workspace switch
+        w.focus_frozen = (5, time.time())
+        w._owe_focus()
+        w.place_sock = _FS([V(5, "DP-9", 2240, 2000, 2000, 1600)])
+        w._give_focus_back()
+        ck("focus-back-leaves-a-window-off-the-shown-workspace",
+           w.place_sock.focused == [] and w.focus_owed is None)
+        # GONE: left alone
+        w.focus_frozen = (5, time.time())
+        w._owe_focus()
+        w.place_sock = _FS([])
+        w._give_focus_back()
+        ck("focus-back-leaves-focus-alone-for-a-closed-window",
+           w.place_sock.focused == [] and w.focus_owed is None)
+        # NO FREEZE (no output event): the window focused now, before any
+        # re-place moves it
+        w.focus_frozen, w.focused = None, 11
+        w._owe_focus()
+        ck("focus-back-without-a-freeze-is-the-current-focus",
+           (w.focus_owed or {}).get("vid") == 11)
+        # BOUNDED: past the cap it is done even while busy
+        w.place_sock = _FS([V(11, "DP-9", 80, 2000, 2000, 1600)])
+        w.focused = 3
+        w.pending = {9: {"v": {"id": 9}, "due": 9e12}}
+        w.focus_owed["until"] = time.time() - 1
+        w._give_focus_back()
+        ck("focus-back-is-bounded", w.place_sock.focused == [11])
+        w.pending = {}
+        # AND THE WIRING: a re-place arms it, the placer gives it
+        w.focus_frozen = (5, time.time())
+        w.place_sock = _FS([V(5, "DP-9", 80, 2000, 2000, 1600)])
+        _sw = w._sweep
+        w._sweep = lambda vids=None: 0
+        try:
+            w._finish_adopt([5], "A", "B", "test")
+        finally:
+            w._sweep = _sw
+        w.st.pop("recheck", None)
+        w.focused = 7
+        w._placer_step()
+        ck("a-re-place-gives-focus-back-through-the-placer",
+           w.place_sock.focused == [5])
+    finally:
+        w.place_sock = _ps
+        w.pending, w.verify, w.focus_owed = {}, {}, None
 
 
 def _t_contracts(ck):

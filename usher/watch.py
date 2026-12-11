@@ -195,6 +195,12 @@ REKEY_TRIES = 2
 # one real dock's kanshi-plus-hook latency, which no amount of rehearsal here
 # can tell us.
 DOCK_HOLD = float(os.environ.get("USHER_DOCK_HOLD", 20))
+# FOCUS IS GIVEN BACK ONCE, at the END of a display-change re-place (hwdp
+# U8): moving windows refocuses them (six times in one measured undock,
+# dragonfly 2026-12-10), so the window the person was on is focused again
+# when the re-place's first read-backs are done, not per window. Bounded:
+# past this many seconds after the re-place it is done whatever is pending.
+FOCUS_BACK_CAP = 30.0
 # How often a network hold asks NetworkManager whether the network is full.
 # One bounded subprocess per tick, and only while something is held.
 NET_POLL = 2.0
@@ -635,6 +641,10 @@ class Watcher:
         # a display change starts (see _freeze_focus).
         self.focus_log = []
         self.out_sizes = {}
+        # THE VIEW FOCUSED BEFORE THE LATEST CHANGE, (vid, at), and the
+        # focus-back the re-place owes: {"vid", "until"} (_give_focus_back).
+        self.focus_frozen = None
+        self.focus_owed = None
         # THE WINDOW A DRAG HOLDS: the focused view at the moment `move` or
         # `resize` switched on. Focus itself cannot answer during the drag,
         # since the grab CLEARS it (a `view-focused` with no view follows the
@@ -2071,6 +2081,7 @@ class Watcher:
             again = self.st.pop("recheck", False)
         if again:
             self._recheck_all()
+        self._guarded("focus", self._give_focus_back)
         if now >= self.visible_due:
             self.visible_due = now + VISIBLE_EVERY
             self._guarded("visible", self._ensure_visible)
@@ -2932,9 +2943,60 @@ class Watcher:
             recs = list(self.focus_log)
         p = engine.focus_before(recs, at)
         engine.publish_focus(p, int(at * 1000))
+        with self.lock:
+            self.focus_frozen = (p[3], at) if p is not None else None
         if p is not None:
             logline(f"focus before the change: {p[0]} "
-                    f"{p[1]:.2f},{p[2]:.2f}")
+                    f"{p[1]:.2f},{p[2]:.2f} view {p[3]}")
+
+    def _owe_focus(self):
+        """Arm the focus-back for the re-place just started. The view is the
+        one frozen when this change started; failing that (a change with no
+        output event, such as the drift backstop), the one focused NOW,
+        which no re-place has moved yet. Consumed by _give_focus_back."""
+        now = time.time()
+        with self.lock:
+            fr, self.focus_frozen = self.focus_frozen, None
+            vid = fr[0] if fr and fr[1] >= now - 600 else self.focused
+            self.focus_owed = ({"vid": vid, "until": now + FOCUS_BACK_CAP}
+                               if vid is not None else None)
+
+    def _give_focus_back(self):
+        """Focus the window the person was on, ONCE, when the re-place has
+        done its work: nothing pending, no re-check asked for, and no
+        read-back of the sweep's still due (its later size watch can run for
+        a minute and is not waited for). Leaves focus alone, and says why,
+        when that window is gone or is not on a workspace on show: giving it
+        focus would switch the person's workspace, which is the integrator's
+        call (hwdp H10). Runs on the placer thread, place_sock's writer."""
+        now = time.time()
+        with self.lock:
+            fo = self.focus_owed
+            if not fo:
+                return
+            busy = (bool(self.pending) or bool(self.st.get("recheck"))
+                    or self.sweep_wait is not None
+                    or any(it.get("tp") and not it.get("late")
+                           for it in self.verify.values()))
+            if busy and now < fo["until"]:
+                return
+            self.focus_owed = None
+            focused = self.focused
+        vid = fo["vid"]
+        late = " (the re-place had not settled)" if busy else ""
+        v = self._fresh_view(vid)
+        if v is None:
+            logline(f"focus back: view {vid} is gone; leaving focus alone")
+            return
+        if not engine.focus_shown(v, self.out_sizes):
+            logline(f"focus back: view {vid} is not on a workspace on show "
+                    f"({v.get('output-name')}); leaving focus alone")
+            return
+        if focused == vid:
+            logline(f"focus back: view {vid} still has it{late}")
+            return
+        self.place_sock.set_focus(vid)
+        logline(f"focus back: view {vid}{late}")
 
     def _take_redisplay(self):
         """Adopt a new display profile on hwdp's request, and re-place.
@@ -3080,6 +3142,7 @@ class Watcher:
         with self.lock:
             self.transition_until = time.time() + LEARN_HOLD
         n = self._sweep(vids)
+        self._owe_focus()
         logline(f"display profile {was} -> {prof} ({why}): {len(self.kb)} "
                 f"known window(s) here; re-placing {n}"
                 + ("; the grid never arrived, so against the one there is"
