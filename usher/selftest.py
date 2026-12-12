@@ -6237,6 +6237,17 @@ def _t_verify(ck):
                _crossed("DP-2", kept=False) == [])
             ck("a-moved-window-that-had-focus-is-not-refocused",
                _crossed("DP-2", prior=7) == [])
+            # A NEW PLACEMENT DROPS THE LAST ONE'S CLOSED WATCH, which is
+            # for another slot: reopened by this move's own resize it seats
+            # the window back (dragonfly 2026-12-11 20:20)
+            _ww = Watcher(launch=False)
+            _ww._restate = lambda vid, e: None
+            _ww.place_sock = _FS2()
+            _ww.watched[7] = {"e": dict(_e, pos=[90, 90]), "cap": 9e12}
+            with contextlib.redirect_stdout(io.StringIO()):
+                _ww._seat_view(_v(10, 20), _e, _o)
+            ck("a-placement-drops-the-last-placements-watch",
+               7 not in _ww.watched)
         finally:
             _w.place = _real_place
     finally:
@@ -17864,6 +17875,18 @@ def _focus_back_cells(ck, w, V, S):
                                      False)
         finally:
             _wmod_focus.logline = _rl
+        # A RE-PLACE AFTER NAMING IS A NEW DECISION: the guess's try does
+        # not count against it
+        _wl.place_tries[78] = 1
+        _wl.deadline[78] = time.time() + 60
+        _wl.st["armed_at"] = time.time()
+        try:
+            _wmod_focus.logline = _said.append
+            _wl._place_allowed(78, "kitty", "t", {"pos": [0, 0]}, True)
+        finally:
+            _wmod_focus.logline = _rl
+        ck("a-re-place-after-naming-starts-a-new-retry-budget",
+           78 not in _wl.place_tries)
         ck("a-window-identified-when-settled-is-said-once",
            _r1 is None and _r2 is None
            and sum("identified when settled" in m for m in _said) == 1)

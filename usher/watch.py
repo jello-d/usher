@@ -1263,6 +1263,9 @@ class Watcher:
         if renamed:
             logline(f"named after a guessed placement, re-placing: "
                     f"{app[:18]} | {title[:30]}")
+            # A NEW DECISION, so a new retry budget: the guess spent one.
+            with self.lock:
+                self.place_tries.pop(vid, None)
         elif dock_chance:
             with self.lock:
                 self.redisplay_ok.discard(vid)
@@ -1804,6 +1807,13 @@ class Watcher:
             v.get("output-name") != o["name"]
         prior = self.focused
         place(self.place_sock, vid, e, o)
+        # THE LAST PLACEMENT'S CLOSED WATCH IS FOR ANOTHER SLOT. Kept, a size
+        # change during THIS move reads as a put-back against it and seats
+        # the window back where it was (dragonfly 2026-12-11 20:20: two work
+        # browser windows placed by a guess, named, re-placed onto their
+        # surfaces, and put straight back onto the guess).
+        with self.lock:
+            self.watched.pop(vid, None)
         if crossing and prior not in (None, vid) and \
                 time.time() < self.focus_kept:
             self.place_sock.set_focus(prior)
