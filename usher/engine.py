@@ -8215,6 +8215,8 @@ def source_trigger(sources, action, run=None, hook=None, windows=None,
         for _stream, _txt, _cap in (("", r.stdout, SOURCE_RELAY_LINES),
                                     ("stderr: ", r.stderr, 4)):
             _lines = (_txt or "").strip().splitlines()
+            if not _stream:
+                _lines = relay_lines(_lines)
             for _ln in _lines[:_cap]:
                 logline(f"  {src} {action}: {_stream}{_ln.strip()[:150]}")
             if len(_lines) > _cap:
@@ -8222,6 +8224,25 @@ def source_trigger(sources, action, run=None, hook=None, windows=None,
                         f"{len(_lines) - _cap} more line(s)")
         n += 1
     return n
+
+
+def relay_lines(lines):
+    """A source's stdout as it is relayed into the log: the `rekey` pairs
+    as ONE count line, everything else as it came. PURE.
+
+    THE PAIRS BURIED THE ONE LINE THAT SAYS WHY. An account binds every id
+    of its previous runs to the current ones, so a dozen windows report
+    eighty opaque pairs, the relay cap took them all, and the
+    "could not follow window" lines that come after (the reason a window
+    came back unnamed) were cut as "... and N more line(s)", twice on one
+    evening (dragonfly 2026-12-11 20:20, 20:57). A pair is two digests and
+    says nothing on its own; how many there were is what a reader wants."""
+    rk = [ln for ln in lines if ln.split(None, 1)[:1] == [SOURCE_REKEY_WORD]]
+    out = [ln for ln in lines
+           if ln.split(None, 1)[:1] != [SOURCE_REKEY_WORD]]
+    if rk:
+        out.append(f"{len(rk)} {SOURCE_REKEY_WORD} pair(s)")
+    return out
 
 
 # --- the OTHER side of that seam: this account's own roster ----------------

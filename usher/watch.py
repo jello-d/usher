@@ -711,6 +711,8 @@ class Watcher:
         # resolves to an identity the store knows, the guess must give way:
         # see _renamed_from_seed.
         self.seeded_as = {}
+        # seeded while their identity had no slot at all (_renamed_from_seed)
+        self.seed_blind = set()
         # THE NETWORK HOLD: when to ask NetworkManager next, and whether a
         # release is running (it launches apps, which can take seconds, so it
         # runs on its own thread and must not start twice).
@@ -767,6 +769,8 @@ class Watcher:
         self.src_seen = {}
         # (source, identifier) -> how many times that account answered `-`
         self.src_dashed = {}
+        # the rows the last source plan was made from (_sources_due)
+        self.src_rows = []
         # consecutive failed chrome re-keys, so the session signature is
         # held back and retried rather than adopted over a lost pass
         self.rekey_tries = 0
@@ -1480,8 +1484,16 @@ class Watcher:
             with self.lock:
                 if seeded or engine.shared_ident(app, _ident, _src or ""):
                     self.seeded_as[vid] = _ident
+                    # SEEDED WHILE ITS OWN NAME HAD NO SLOT: a slot arriving
+                    # under that name later is still news (_renamed_from_seed)
+                    if seeded and not any(k in self.kb for k in
+                                          engine.slot_keys(
+                                              self.kb, app, _ident,
+                                              _src or "")):
+                        self.seed_blind.add(vid)
                 else:
                     self.seeded_as.pop(vid, None)
+                    self.seed_blind.discard(vid)
         if moved:
             with self.lock:
                 self.slot_held[skey] = vid
@@ -1534,6 +1546,8 @@ class Watcher:
                 return
             first = vid not in self.user_placed
             self.user_placed.add(vid)
+            self.seeded_as.pop(vid, None)
+            self.seed_blind.discard(vid)
             self.verify.pop(vid, None)
             self.watched.pop(vid, None)
             self.pending.pop(vid, None)
@@ -1562,14 +1576,26 @@ class Watcher:
         if was is None:
             return False
         now = identity(v)
-        if now == was:
-            return False
         _src = engine.source_of(v) or ""
         app = app_of(v)
-        known = any(k in self.kb for k in engine.slot_keys(
+        with self.lock:
+            mine = self.learned.get(vid)
+            blind = vid in self.seed_blind
+        # A SLOT THAT ARRIVED UNDER THE SAME NAME counts too: a window
+        # seeded because its identity had no slot YET, and then given one by
+        # a re-key (dragonfly 2026-12-11 20:57:32: a Chrome window seeded
+        # from its surface in the same second Chrome's restart re-key moved
+        # its slot onto that very id, and left on the seed). Never a slot
+        # learned FROM this window, which is the seed itself.
+        if now == was and not blind:
+            return False
+        known = any(k in self.kb and k != mine for k in engine.slot_keys(
             self.kb, app, now, _src))
+        if now == was and not known:
+            return False
         with self.lock:
             self.seeded_as.pop(vid, None)
+            self.seed_blind.discard(vid)
             if not known:
                 return False
             for _k in [k for k, _v in self.slot_held.items() if _v == vid]:
@@ -2396,6 +2422,8 @@ class Watcher:
                     self._profile_drift()
                 if not self._in_transition():
                     self._poll_surfaces(cap)
+                if not self._in_transition():
+                    self._sources_due()
                 self._write_status()
                 pollstreak = 0
             except Exception as e:                         # noqa: BLE001
@@ -3478,6 +3506,34 @@ class Watcher:
         self._adopt_profile(cur, "noticed, no hook")
         return False
 
+    def _sources_due(self, now=None):
+        """Is an ask of a source due, by the clock, since the last capture?
+        Then the store is marked dirty, so a capture runs and asks.
+
+        THE ASK RIDES ON A CAPTURE, and a capture runs only when something
+        changed. A desk that went quiet after a login therefore never made
+        the re-asks the plan had scheduled: two work browser windows the
+        account could not name yet (`-`, Chrome not having written them)
+        were asked about three times in 26s and then not again, and sat
+        unnamed and unplaced until something else happened (dragonfly
+        2026-12-11 20:58). Asked here with the plan's own rows and state,
+        neither of which it changes, so the schedule is the plan's."""
+        rows = self.src_rows
+        if not rows:
+            return False
+        try:
+            plan, _ = engine.source_refresh_plan(
+                rows, self.src_asked, time.time() if now is None else now,
+                self.src_seen, answered=engine._SOURCE_WINDOWS,
+                dashed=self.src_dashed)
+        except Exception:                                  # noqa: BLE001
+            return False
+        if not plan:
+            return False
+        with self.lock:
+            self.st["dirty"] = True
+        return True
+
     def _poll_sources(self, snap):
         """Ask a source to identify its own windows when we cannot, and apply
         what it says about its restarted browser. Returns whether anything
@@ -3499,6 +3555,8 @@ class Watcher:
         every outcome of it is optional: without it the windows keep the
         source-alone key, which is where they were before any of this.
         """
+        # KEPT FOR _sources_due, which asks the same plan between captures
+        self.src_rows = snap["windows"]
         try:
             plan, self.src_seen = engine.source_refresh_plan(
                 snap["windows"], self.src_asked, time.time(),
@@ -3845,6 +3903,7 @@ class Watcher:
                 self.learned.pop(v["id"], None)
                 self.user_placed.discard(v["id"])
                 self.seeded_as.pop(v["id"], None)
+                self.seed_blind.discard(v["id"])
                 self.left_keys.pop(v["id"], None)
                 self.guard.pop(v["id"], None)
                 # and forget having SAID it was refused, or a new window

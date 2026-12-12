@@ -2522,6 +2522,31 @@ def _t_resolution(ck):
             ck("source-trigger-records-the-rekey-for-the-worker",
                engine.take_source_rekey("titan")
                == {_D11: _D91, _D22: _D92})
+            # AND RELAYS WHY A WINDOW WAS NOT FOLLOWED, past any number of
+            # pairs (the relay cap cut it twice, dragonfly 2026-12-11)
+            _rk_big = ("\n".join([f"rekey {_D11} {_D91}"] * 200)
+                       + "\nusher: could not follow window zz")
+
+            def _sr_big(_argv, **_k):
+                class R:
+                    returncode = 0
+                    stderr = ""
+                    stdout = _rk_big
+                return R()
+            _said_rk = []
+            _rlg_rk = engine.logline
+            engine._announce = lambda *_a, **_k: None
+            try:
+                engine.logline = _said_rk.append
+                engine.source_trigger(["titan"], "capture", run=_sr_big,
+                                      hook=_hk4)
+            finally:
+                engine.logline = _rlg_rk
+                engine._announce = _ra_rk
+            engine.take_source_rekey("titan")
+            ck("source-trigger-relays-the-follow-failure-past-the-pairs",
+               any("could not follow window zz" in m for m in _said_rk)
+               and any("200 rekey pair(s)" in m for m in _said_rk))
 
             # ---- AN OWNED APP WHOSE PLUGIN CANNOT ACT ON A ROSTER ---------
             # THE BUG: the account's terminal was in its roster, counted
@@ -5250,6 +5275,42 @@ def _t_slots(ck):
         r2.seeded_as[11] = _ident9
         r2._try_place(V(11))
         ck("control-a-seeded-window-with-the-same-name-is-left", s5 == [])
+        # ...UNLESS IT WAS SEEDED BECAUSE ITS NAME HAD NO SLOT AT ALL, and a
+        # slot has arrived under that name since (a Chrome restart re-key,
+        # dragonfly 2026-12-11 20:57:32)
+        s5b = []
+        r2b = _settled_watcher()
+        r2b._seat_view = lambda v, e, o: (s5b.append(v["id"]) or True)
+        r2b.placed.add(11)
+        r2b.seeded_as[11] = _ident9
+        r2b.seed_blind.add(11)
+        r2b._try_place(V(11))
+        ck("a-seed-made-blind-is-re-placed-when-its-name-gains-a-slot",
+           s5b == [11] and 11 not in r2b.seed_blind)
+        # ...but never onto a slot learned FROM it, which is the seed itself
+        s5c = []
+        r2c = _settled_watcher()
+        r2c._seat_view = lambda v, e, o: (s5c.append(v["id"]) or True)
+        r2c.placed.add(11)
+        r2c.seeded_as[11] = _ident9
+        r2c.seed_blind.add(11)
+        r2c.kb = {k: e for k, e in r2c.kb.items()
+                  if k in engine.slot_keys(r2c.kb, "signal", _ident9, "")}
+        r2c.learned[11] = next(iter(r2c.kb), None)
+        r2c._try_place(V(11))
+        ck("control-a-seed-is-not-re-placed-onto-its-own-learned-slot",
+           s5c == [])
+        # AND A LOOK BEFORE THE SLOT ARRIVES DOES NOT SPEND THE CLAIM: the
+        # re-key can land after the first re-check
+        r2d = _settled_watcher()
+        r2d.kb = {}
+        r2d._seat_view = lambda v, e, o: True
+        r2d.placed.add(11)
+        r2d.seeded_as[11] = _ident9
+        r2d.seed_blind.add(11)
+        r2d._try_place(V(11))
+        ck("a-blind-seed-keeps-its-claim-until-a-slot-arrives",
+           r2d.seeded_as.get(11) == _ident9 and 11 in r2d.seed_blind)
         s6 = []
         r3 = _settled_watcher()
         r3.kb = {}
@@ -5277,6 +5338,8 @@ def _t_slots(ck):
         r4._try_place(V(13))
         ck("a-seeded-placement-records-the-name-it-was-guessed-under",
            r4.seeded_as.get(13) == _ident9)
+        ck("a-seed-with-no-slot-under-its-name-is-recorded-blind",
+           13 in r4.seed_blind)
         r5 = _settled_watcher()
         r5._seat_view = _seated(r5)
         r5.deadline[14] = _t.time() + PLACE_GRACE
@@ -17924,6 +17987,46 @@ def _focus_back_cells(ck, w, V, S):
         ck("a-change-not-seen-beginning-records-focus-at-the-re-place",
            _missed == 1)
         ck("a-change-seen-beginning-keeps-its-own-record", len(_frz2) == 1)
+        # A RE-ASK OF AN ACCOUNT IS DUE BY THE CLOCK, not only when a
+        # capture happens to run: a quiet desk never made the scheduled
+        # re-asks (dragonfly 2026-12-11 20:58)
+        _wd = type(w)(launch=False)
+        _wd.st["dirty"] = False
+        ck("no-rows-means-no-ask-is-due",
+           _wd._sources_due() is False and not _wd.st["dirty"])
+        _wd.src_rows = [{"source": "titan", "app_id": "google-chrome",
+                         "identifier": "a" * 32, "key": "titan"}]
+        _wd.src_seen = {"titan": (frozenset({"google-chrome"}), 0.0,
+                                  frozenset())}
+        _wd.src_dashed = {("titan", "a" * 32): 2}
+        _wd.src_asked = {"titan": time.time()}
+        _rsw = engine._SOURCE_WINDOWS
+        try:
+            engine._SOURCE_WINDOWS = {"titan": {"a" * 32: "-"}}
+            _not_yet = _wd._sources_due()
+            _wd.src_asked = {"titan": time.time() - 60}
+            _due = _wd._sources_due()
+        finally:
+            engine._SOURCE_WINDOWS = _rsw
+        ck("a-scheduled-re-ask-waits-for-its-backoff", _not_yet is False)
+        ck("a-scheduled-re-ask-marks-a-capture-due",
+           _due is True and _wd.st["dirty"] is True)
+        import ast as _ast3
+        import textwrap as _tw3
+        _cl3 = _ast3.parse(_tw3.dedent(
+            inspect.getsource(type(w)._capture_loop)))
+        ck("the-capture-loop-asks-whether-a-re-ask-is-due",
+           any(isinstance(c, _ast3.Call)
+               and getattr(c.func, "attr", "") == "_sources_due"
+               for c in _ast3.walk(_cl3)))
+        # THE RELAY SHOWS WHY A WINDOW WAS NOT FOLLOWED: the rekey pairs are
+        # a count, so they cannot push that line past the cap
+        _rel = engine.relay_lines(["usher: recorded 1 app(s)"]
+                                  + ["rekey a b"] * 90
+                                  + ["usher: could not follow window x"])
+        ck("the-relay-counts-the-rekey-pairs",
+           "90 rekey pair(s)" in _rel and len(_rel) == 3
+           and "usher: could not follow window x" in _rel)
         # A WINDOW NAMED AFTER PLACE MODE IS LEFT WHERE IT OPENED, AND SAYS
         # SO: that refusal left no line (dragonfly 2026-12-11 20:02)
         _wl = type(w)(launch=False)
