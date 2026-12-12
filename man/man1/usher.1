@@ -298,9 +298,11 @@ of that output (0 to 1, so the top and bottom halves of a split panel differ),
 the change it describes (milliseconds since the epoch at which the change
 was first seen), and the window's compositor view id, or
 .B \-
-when none was recorded. When the display change's re-place is done, that
-window is given focus again, once, if it is still open and on a workspace on
-show; otherwise focus is left alone and the log says why. Recorded
+when none was recorded. As soon as the display change's re-place has issued
+its placements, that window is given focus again, once, if it is still open
+and on a workspace on show; otherwise focus is left alone and the log says
+why. A later retry that moves another window to another output does not take
+focus from it. Recorded
 continuously and frozen when a change starts, so
 it never reports the focus the compositor assigns afterwards; a focus change
 in the second before the change is not trusted for that reason. Exits 1 and

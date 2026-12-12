@@ -6208,6 +6208,35 @@ def _t_verify(ck):
             # around for the whole 120s grace.
             w, _ = _seated(tries=len(PLACE_VERIFY))
             ck("verify-arms-nothing-past-the-budget", 7 not in w.verify)
+
+            # A MOVE ONTO ANOTHER OUTPUT TAKES FOCUS (wayfire focuses a view
+            # moved to the active output), so once a re-place has given focus
+            # back, a later cross-output retry puts it back where it was
+            # (hwdp U9). Driven through the real _seat_view.
+            class _FS2:
+                def __init__(self):
+                    self.f = []
+
+                def set_focus(self, vid):
+                    self.f.append(vid)
+
+            def _crossed(out, kept=True, prior=3):
+                w = Watcher(launch=False)
+                w._restate = lambda vid, e: None
+                w.place_sock = _FS2()
+                w.focused = prior
+                w.focus_kept = time.time() + 30 if kept else 0.0
+                with contextlib.redirect_stdout(io.StringIO()):
+                    w._seat_view(_v(10, 20, out=out), _e, _o)
+                return w.place_sock.f
+            ck("a-cross-output-move-keeps-focus-given-back",
+               _crossed("DP-2") == [3])
+            ck("a-same-output-move-leaves-focus-alone",
+               _crossed(_o["name"]) == [])
+            ck("focus-is-kept-only-after-a-re-place-gave-it-back",
+               _crossed("DP-2", kept=False) == [])
+            ck("a-moved-window-that-had-focus-is-not-refocused",
+               _crossed("DP-2", prior=7) == [])
         finally:
             _w.place = _real_place
     finally:
@@ -16054,6 +16083,40 @@ def _t_displays(ck):
             finally:
                 Watcher._sweep, _wmod.SWEEP_LIST_PAUSE = _rsw2, _rpause
                 w.redisplay_ok = set()
+            # THE SURFACE MAP IS ASKED FRESH, AND BEFORE THE PINS MOVE: during
+            # a change nothing refreshes its cache, so it could still describe
+            # the desk being left (hwdp U9 found this while making the asks
+            # parallel). And the asks are PARALLEL: two of 0.4s each, run
+            # together, cost one.
+            _asked = []
+            _rsm, _rfp = engine.surface_map, Watcher._follow_pins
+
+            def _slow_map(fresh=False):
+                _time.sleep(0.4)
+                _asked.append(("map", fresh))
+                return {}, ""
+
+            def _slow_grid():
+                _time.sleep(0.4)
+                return (3, 3)
+            try:
+                engine.surface_map, engine.desk_grid = _slow_map, _slow_grid
+                Watcher._follow_pins = lambda self, why: (
+                    _asked.append(("pins", why)) or 0)
+                w.place_sock = _Sock(_lv, _g3)
+                _swept.clear()
+                _t0 = _time.time()
+                w._adopt_profile("LAPTOP", "test")
+                _took = _time.time() - _t0
+            finally:
+                engine.surface_map, Watcher._follow_pins = _rsm, _rfp
+                engine.desk_grid = lambda: (3, 3)
+            ck("a-desk-change-asks-the-surface-map-fresh-before-moving-pins",
+               ("map", True) in _asked and ("pins", "desk change") in _asked
+               and _asked.index(("map", True))
+               < _asked.index(("pins", "desk change")))
+            ck("a-desk-change-asks-hwdp-in-parallel",
+               _took < 0.75 and _swept == [[42]])
             # CONTROL: the grid already right re-places at once, as before.
             _swept.clear()
             w.place_sock = _Sock(_lv, _g3)
@@ -17671,17 +17734,31 @@ def _focus_back_cells(ck, w, V, S):
         w.pending = {9: {"v": {"id": 9}, "due": 0}}
         w._give_focus_back()
         w.pending = {}
-        w.verify = {9: {"tp": True, "due": 0}}
+        w.st["recheck"] = True
         w._give_focus_back()
+        w.st.pop("recheck", None)
+        w.sweep_wait = {"until": 9e12}
+        w._give_focus_back()
+        w.sweep_wait = None
         ck("focus-back-waits-for-the-re-place",
            w.place_sock.focused == [] and w.focus_owed is not None)
-        # a late size watch is NOT waited for
-        w.verify = {9: {"tp": True, "late": True, "until": 9e12}}
+        # ITS READ-BACKS ARE NOT WAITED FOR (hwdp U9: 2.2s of focus
+        # elsewhere after the windows were in place): first looks and the
+        # late size watch alike
+        w.verify = {9: {"tp": True, "due": 9e12},
+                    8: {"tp": True, "late": True, "until": 9e12}}
+        w.focus_kept = 0.0
         w._give_focus_back()
         w._give_focus_back()
-        ck("focus-back-focuses-once-when-the-re-place-is-done",
+        ck("focus-back-focuses-once-when-the-placements-are-issued",
            w.place_sock.focused == [5] and w.focus_owed is None)
+        ck("focus-back-keeps-focus-for-the-rest-of-the-pass",
+           w.focus_kept > time.time())
         w.verify = {}
+        # A NEW RE-PLACE STARTS UNKEPT: its own moves before it gives focus
+        # back are not undone in favour of the last change's window
+        w._owe_focus()
+        ck("a-new-re-place-drops-the-kept-focus", w.focus_kept == 0.0)
         # NOT ON SHOW: left alone, never a workspace switch
         w.focus_frozen = (5, time.time())
         w._owe_focus()
@@ -17724,9 +17801,42 @@ def _focus_back_cells(ck, w, V, S):
         w._placer_step()
         ck("a-re-place-gives-focus-back-through-the-placer",
            w.place_sock.focused == [5])
+        # THE CAPTURE LOOP'S TICK IS CUT SHORT while a change is in force and
+        # its re-place is asked for or waiting (hwdp U9: the 1s sleep was
+        # most of told-to-placed), and is the plain second otherwise.
+        _wn = type(w)(launch=False)
+        _seen = {"redisplay": "not-the-file-now"}
+
+        def _napped(changing, waiting):
+            _wn.changing_until = time.time() + 30 if changing else 0.0
+            _wn.sweep_wait = {"until": 9e12} if waiting else None
+            _t = time.time()
+            _wn._nap(_seen)
+            return time.time() - _t
+        ck("the-tick-is-short-when-hwdp-has-asked-during-a-change",
+           _napped(True, False) < 0.5)
+        ck("the-tick-is-a-second-outside-a-change",
+           _napped(False, False) >= 0.9)
+        # with NO request outstanding, so only the wait can cut it short
+        _seen["redisplay"] = engine.store_mtime(engine.REDISPLAY_FILE)
+        ck("the-tick-is-short-while-a-re-place-waits-for-the-grid",
+           _napped(False, True) < 0.5)
+        ck("the-tick-is-a-second-during-a-change-nobody-asked-about",
+           _napped(True, False) >= 0.9)
+        # AND THE LOOP TAKES ITS TICK FROM IT: the cells above say nothing
+        # about whether anything calls it
+        import ast as _ast2
+        import textwrap
+        _cl = _ast2.parse(textwrap.dedent(
+            inspect.getsource(type(w)._capture_loop)))
+        ck("the-capture-loop-takes-its-tick-from-the-nap",
+           any(isinstance(c, _ast2.Call)
+               and getattr(c.func, "attr", "") == "_nap"
+               for c in _ast2.walk(_cl)))
     finally:
         w.place_sock = _ps
         w.pending, w.verify, w.focus_owed = {}, {}, None
+        w.focus_kept, w.sweep_wait = 0.0, None
 
 
 def _t_contracts(ck):

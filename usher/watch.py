@@ -198,9 +198,17 @@ DOCK_HOLD = float(os.environ.get("USHER_DOCK_HOLD", 20))
 # FOCUS IS GIVEN BACK ONCE, at the END of a display-change re-place (hwdp
 # U8): moving windows refocuses them (six times in one measured undock,
 # dragonfly 2026-12-10), so the window the person was on is focused again
-# when the re-place's first read-backs are done, not per window. Bounded:
-# past this many seconds after the re-place it is done whatever is pending.
+# as soon as the re-place has issued its placements, not per window (U9).
+# Bounded: past this many seconds after the re-place it is done whatever is
+# pending, and for this long after it our own cross-output moves keep it.
 FOCUS_BACK_CAP = 30.0
+# While a display change is in force the capture loop looks for hwdp's
+# request (and the grid a waiting re-place needs) this often, not once a
+# second (_nap).
+NAP_STEP = 0.1
+# How long a desk change waits for hwdp's answers it asked for in parallel
+# (_adopt_profile). Above the slowest one's own subprocess timeout (5s).
+ADOPT_ASK_WAIT = 6.0
 # How often a network hold asks NetworkManager whether the network is full.
 # One bounded subprocess per tick, and only while something is held.
 NET_POLL = 2.0
@@ -645,6 +653,9 @@ class Watcher:
         # focus-back the re-place owes: {"vid", "until"} (_give_focus_back).
         self.focus_frozen = None
         self.focus_owed = None
+        # until when focus given back is kept across our own cross-output
+        # moves (_seat_view); 0 when no re-place has given it back.
+        self.focus_kept = 0.0
         # THE WINDOW A DRAG HOLDS: the focused view at the moment `move` or
         # `resize` switched on. Focus itself cannot answer during the drag,
         # since the grab CLEARS it (a `view-focused` with no view follows the
@@ -1771,7 +1782,18 @@ class Watcher:
                 self._restate(vid, e)
                 return
         self._guard_record(vid, g, e, o)
+        # A MOVE ONTO ANOTHER OUTPUT TAKES FOCUS (wayfire focuses a view
+        # moved to the active output). Once a re-place has given focus back,
+        # it stays where the person had it: see _give_focus_back.
+        crossing = bool(v.get("output-name")) and \
+            v.get("output-name") != o["name"]
+        prior = self.focused
         place(self.place_sock, vid, e, o)
+        if crossing and prior not in (None, vid) and \
+                time.time() < self.focus_kept:
+            self.place_sock.set_focus(prior)
+            logline(f"focus kept on view {prior} across the move of view "
+                    f"{vid} to {o['name']}")
         self.placed.add(vid)
         self._restate(vid, e)
         msg = (f"placed  {app[:18]:18} {e['output']} "
@@ -2314,7 +2336,12 @@ class Watcher:
                 "chrome": chrome.session_sig()}
         errstreak = pollstreak = 0
         while True:
-            time.sleep(1)
+            # UNDER ITS OWN GUARD, since a stat or the lock failing must not
+            # end the thread; the plain second is the fallback.
+            try:
+                self._nap(seen)
+            except Exception:                              # noqa: BLE001
+                time.sleep(1)
             # THESE THREE SAT OUTSIDE THE GUARD BELOW, so anything they
             # failed to catch internally killed the capture thread and
             # snapshots simply stopped. The tick still proceeds to the
@@ -2364,6 +2391,27 @@ class Watcher:
             except Exception as e:
                 errstreak += 1
                 cap = self._capture_failed(e, cap, errstreak)
+
+    def _nap(self, seen):
+        """The capture loop's one-second tick, cut short while a display
+        change is in force and its re-place has been asked for or is waiting
+        on the grid. hwdp U9: the loop's 1s sleep was most of the time
+        between hwdp telling usher and usher placing anything (up to a
+        second, on a path the person is waiting on). Outside a change it is
+        the plain second: nothing is in a hurry and a stat per 0.1s would buy
+        nothing."""
+        end = time.time() + 1.0
+        while True:
+            step = min(NAP_STEP, end - time.time())
+            if step <= 0:
+                return
+            time.sleep(step)
+            with self.lock:
+                hurry = (self.changing_until > time.time()
+                         or self.sweep_wait is not None)
+            if hurry and (self.sweep_wait is not None or
+                          store_mtime(REDISPLAY_FILE) != seen["redisplay"]):
+                return
 
     def _follow_pins(self, why):
         """Move the loaded store's pins to where their surfaces are now
@@ -2957,15 +3005,22 @@ class Watcher:
         now = time.time()
         with self.lock:
             fr, self.focus_frozen = self.focus_frozen, None
+            self.focus_kept = 0.0
             vid = fr[0] if fr and fr[1] >= now - 600 else self.focused
             self.focus_owed = ({"vid": vid, "until": now + FOCUS_BACK_CAP}
                                if vid is not None else None)
 
     def _give_focus_back(self):
-        """Focus the window the person was on, ONCE, when the re-place has
-        done its work: nothing pending, no re-check asked for, and no
-        read-back of the sweep's still due (its later size watch can run for
-        a minute and is not waited for). Leaves focus alone, and says why,
+        """Focus the window the person was on, ONCE, as soon as the
+        re-place has ISSUED its placements: nothing pending, no re-check
+        asked for, no grid still awaited. Its read-backs are NOT waited for
+        (hwdp U9: they held focus elsewhere for 2.2s after the windows were
+        in place). That is safe because only one thing a read-back can do
+        moves focus: a placement onto ANOTHER output, which wayfire's
+        move_view_to_output follows with focus_view when that output is the
+        active one. A same-output re-size or re-seat does not. So the rare
+        cross-output retry puts focus back where it was itself (_seat_view,
+        while `focus_kept`). Leaves focus alone, and says why,
         when that window is gone or is not on a workspace on show: giving it
         focus would switch the person's workspace, which is the integrator's
         call (hwdp H10). Runs on the placer thread, place_sock's writer."""
@@ -2975,13 +3030,15 @@ class Watcher:
             if not fo:
                 return
             busy = (bool(self.pending) or bool(self.st.get("recheck"))
-                    or self.sweep_wait is not None
-                    or any(it.get("tp") and not it.get("late")
-                           for it in self.verify.values()))
+                    or self.sweep_wait is not None)
             if busy and now < fo["until"]:
                 return
             self.focus_owed = None
             focused = self.focused
+            # KEPT for the rest of the pass: a later read-back retry that
+            # moves a window onto another output must not take it away
+            # (_seat_view).
+            self.focus_kept = now + FOCUS_BACK_CAP
         vid = fo["vid"]
         late = " (the re-place had not settled)" if busy else ""
         v = self._fresh_view(vid)
@@ -3063,6 +3120,27 @@ class Watcher:
         changed under a window that was already settled, so its slot is new
         information". Overloading the first would have made its own meaning
         unreadable."""
+        # THE THREE QUESTIONS FOR hwdp, ASKED AT ONCE. Each is a subprocess
+        # (70, 125 and 160ms measured on dragonfly) and none needs another's
+        # answer, so serially they were a third of a second of a dock the
+        # person waits through (hwdp U9).
+        # THE SURFACE MAP IS ASKED FRESH, which it was not: _poll_surfaces
+        # does not run during a display change, so the cache could still
+        # hold the desk being LEFT (TTL 5s, the request arriving ~4.5s into
+        # the change), and _follow_pins below would then move this desk's
+        # pins by the other desk's surfaces.
+        pre = {}
+
+        def _ask(k, f):
+            try:
+                pre[k] = f()
+            except Exception:                              # noqa: BLE001
+                pre[k] = None
+        asks = [threading.Thread(target=_ask, args=a, daemon=True) for a in
+                (("grid", engine.desk_grid),
+                 ("surf", lambda: engine.surface_map(fresh=True)))]
+        for t in asks:
+            t.start()
         # THE PANEL MAP IS CERTAINLY STALE NOW, and it is cached, so re-ask
         # before anything resolves a slot against it. This is the one moment a
         # connector can have changed what monitor it names.
@@ -3085,6 +3163,8 @@ class Watcher:
             # Reading it as "no windows" re-placed nothing twice (dragonfly
             # 2026-11-13 17:14 and 2026-11-17 12:01).
             vids = None
+        for t in asks:
+            t.join(ADOPT_ASK_WAIT)
         now = time.time()
         with self.lock:
             # THE STORE BEING LEFT, as it stood: a desk change is the riskiest
@@ -3118,7 +3198,7 @@ class Watcher:
         # The hold stays in force while it waits, so nothing is learned from
         # the in-between layout, and it is BOUNDED, so a grid that never
         # arrives costs a late sweep rather than none.
-        want = engine.desk_grid()
+        want = pre.get("grid")
         try:
             outs = self.place_sock.list_outputs()
         except Exception:                                  # noqa: BLE001
