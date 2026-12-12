@@ -194,7 +194,9 @@ REKEY_TRIES = 2
 # anything it did is believed. A tunable because the honest value depends on
 # one real dock's kanshi-plus-hook latency, which no amount of rehearsal here
 # can tell us.
-DOCK_HOLD = float(os.environ.get("USHER_DOCK_HOLD", 20))
+# DEFINED IN engine, which the no-daemon path of `display-changed` bounds
+# its grid wait by too (hwdp U12); one value, read once.
+DOCK_HOLD = engine.DOCK_HOLD
 # FOCUS IS GIVEN BACK ONCE, at the END of a display-change re-place (hwdp
 # U8): moving windows refocuses them (six times in one measured undock,
 # dragonfly 2026-12-10), so the window the person was on is focused again
@@ -2447,13 +2449,19 @@ class Watcher:
                 cap = self._capture_failed(e, cap, errstreak)
 
     def _nap(self, seen):
-        """The capture loop's one-second tick, cut short while a display
-        change is in force and its re-place has been asked for or is waiting
-        on the grid. hwdp U9: the loop's 1s sleep was most of the time
-        between hwdp telling usher and usher placing anything (up to a
-        second, on a path the person is waiting on). Outside a change it is
-        the plain second: nothing is in a hurry and a stat per 0.1s would buy
-        nothing."""
+        """The capture loop's one-second tick, cut short by hwdp's request
+        to re-place, or while a re-place waits on the grid. hwdp U9: the
+        loop's 1s sleep was most of the time between hwdp telling usher and
+        usher placing anything (up to a second, on a path the person is
+        waiting on).
+
+        A REQUEST CUTS IT SHORT WHETHER OR NOT A CHANGE IS IN FORCE (hwdp
+        U12). It used to need one, which held while hwdp's hook ran after
+        the integrator's: by then this loop had polled the outputs. Started
+        ALONGSIDE, the hook can arrive first, since an arriving monitor is
+        seen only by that one-second poll (wayfire sends no output-added),
+        and the request then sat out the rest of the second. A stat per
+        0.1s is the whole cost."""
         end = time.time() + 1.0
         while True:
             step = min(NAP_STEP, end - time.time())
@@ -2461,10 +2469,9 @@ class Watcher:
                 return
             time.sleep(step)
             with self.lock:
-                hurry = (self.changing_until > time.time()
-                         or self.sweep_wait is not None)
-            if hurry and (self.sweep_wait is not None or
-                          store_mtime(REDISPLAY_FILE) != seen["redisplay"]):
+                waiting = self.sweep_wait is not None
+            if waiting or (store_mtime(REDISPLAY_FILE)
+                           != seen["redisplay"]):
                 return
 
     def _follow_pins(self, why):
@@ -3261,6 +3268,16 @@ class Watcher:
             logline(f"display profile {prof} is the one loaded and nothing "
                     "is changing: nothing to re-place")
             return ""
+        # hwdp's REQUEST IS A BEGINNING TOO (hwdp U12). Run alongside the
+        # integrator's hook it can arrive before this loop has polled the
+        # outputs (an arriving monitor sends no event), and the change then
+        # had not begun here: the adoption recorded focus as "not seen
+        # beginning", and the output poll a moment later began the change
+        # over the top, freezing focus AFTER the re-place had moved it. So
+        # the change begins here, and the poll finds it in force and only
+        # extends the hold.
+        if not changing and prof != self.kb_profile:
+            self._begin_transition("hwdp")
         self._adopt_profile(prof, "on request")
         return prof
 
@@ -3377,6 +3394,15 @@ class Watcher:
             outs = self.place_sock.list_outputs()
         except Exception:                                  # noqa: BLE001
             outs = []
+        # THE OUTPUT POLL'S BASELINE IS THIS DESK'S OUTPUTS NOW (hwdp U12).
+        # A request that arrives before the poll has seen the outputs move
+        # began the change itself (_take_redisplay); left alone, the poll
+        # would then see the same move and stretch the learning hold a whole
+        # DOCK_HOLD past this re-place. Taken from the same listing, on the
+        # same (capture) thread the poll runs on. A later change, a flap
+        # included, still differs from it.
+        if outs:
+            self.outputs_seen = frozenset(o.get("name") for o in outs)
         if not engine.grid_settled(outs, want):
             with self.lock:
                 self.sweep_wait = {"vids": vids, "want": want,

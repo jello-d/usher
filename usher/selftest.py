@@ -15804,6 +15804,72 @@ def _t_displays(ck):
     # A degenerate input: no resolvable profile concludes nothing.
     ck("redisplay-no-profile-does-nothing",
        engine.redisplay_plan("abc", "", 123) == "none")
+    # WITH NO DAEMON, display-changed WAITS FOR THE GRID (hwdp U12): run
+    # alongside the integrator's hook it starts before the grid is set.
+    _wg = [dict(workspace={"grid_width": 2, "grid_height": 2})]
+    _wg3 = [dict(workspace={"grid_width": 3, "grid_height": 3})]
+    _clk = [0.0]
+    _calls = []
+
+    def _outs_after(n, good):
+        def f():
+            _calls.append(1)
+            if len(_calls) == 1 and good == "raise":
+                raise KeyError("name")
+            return _wg3 if len(_calls) > n else _wg
+        return f
+
+    def _tick(d):
+        _clk[0] += d
+    ck("wait-for-grid-with-nothing-declared-asks-nothing",
+       engine.wait_for_grid(None, _outs_after(0, 1), 5) and _calls == [])
+    _calls.clear()
+    _clk[0] = 0.0
+    ck("wait-for-grid-returns-once-it-arrives",
+       engine.wait_for_grid((3, 3), _outs_after(2, 1), 5, sleep=_tick,
+                            clock=lambda: _clk[0]) and len(_calls) == 3)
+    _calls.clear()
+    _clk[0] = 0.0
+    ck("wait-for-grid-gives-up-at-the-bound",
+       not engine.wait_for_grid((3, 3), _outs_after(99, 1), 1.0,
+                                sleep=_tick, clock=lambda: _clk[0])
+       and 1.0 <= _clk[0] <= 1.2)
+    _calls.clear()
+    _clk[0] = 0.0
+    try:
+        _wr = engine.wait_for_grid((3, 3), _outs_after(1, "raise"), 5,
+                                   sleep=_tick, clock=lambda: _clk[0])
+    except Exception:                                      # noqa: BLE001
+        _wr = "RAISED"
+    ck("wait-for-grid-reads-an-unanswered-listing-as-not-yet",
+       _wr is True)
+    # AND THE NO-DAEMON PATH WAITS BEFORE IT RESTORES, driven: the cells
+    # above say nothing about whether anything calls it
+    _order = []
+    _keep = {k: getattr(engine, k) for k in
+             ("profile_id", "watcher_pid", "desk_grid", "wait_for_grid",
+              "do_restore", "logline", "runtime_dir")}
+    _rd = tempfile.mkdtemp(prefix="usher-u12d-")
+    try:
+        engine.profile_id = lambda fresh=False: "NEWDESK"
+        engine.watcher_pid = lambda: None
+        engine.runtime_dir = lambda: _rd
+        engine.desk_grid = lambda: (3, 3)
+        engine.wait_for_grid = lambda want, outs, bound: (
+            _order.append(("wait", want, bound)) or False)
+        engine.do_restore = lambda dry=False: _order.append(("restore",))
+        _said = []
+        engine.logline = _said.append
+        engine.do_display_changed()
+        ck("display-changed-with-no-daemon-waits-for-the-grid-first",
+           [o[0] for o in _order] == ["wait", "restore"]
+           and _order[0][1] == (3, 3)
+           and _order[0][2] == engine.DOCK_HOLD
+           and any("grid never arrived" in m for m in _said))
+    finally:
+        for k, v in _keep.items():
+            setattr(engine, k, v)
+        shutil.rmtree(_rd, ignore_errors=True)
 
     # ---- the daemon's side of it, on a real Watcher -----------------------
     w = Watcher(launch=False)
@@ -16203,6 +16269,25 @@ def _t_displays(ck):
             w.place_sock = _Sock(_lv, _g2)
             w._adopt_profile("LAPTOP", "test")
             ck("no-declared-grid-re-places-at-once", _swept == [[42]])
+            # THE ADOPTION RE-BASELINES THE OUTPUT POLL (hwdp U12): a
+            # request ahead of the poll began the change itself, and the
+            # poll seeing the same move later stretched the learning hold a
+            # whole DOCK_HOLD past the re-place.
+            w.outputs_seen = frozenset(["OLD-1"])
+            w.place_sock = _Sock(_lv, _g3)
+            w._adopt_profile("LAPTOP", "test")
+            ck("a-desk-change-re-baselines-the-output-poll",
+               w.outputs_seen == frozenset(o.get("name") for o in _g3))
+
+            class _NoOuts(_Sock):
+                def list_outputs(self):
+                    raise KeyError("name")
+            w.outputs_seen = frozenset(["OLD-1"])
+            w.place_sock = _NoOuts(_lv, _g3)
+            w._adopt_profile("LAPTOP", "test")
+            ck("an-unreadable-output-list-leaves-the-poll-baseline",
+               w.outputs_seen == frozenset(["OLD-1"]))
+            w.outputs_seen = None
         finally:
             Watcher._sweep, engine.desk_grid = _rsw, _rdg
             _wmod.load_knowledge, _wmod.logline = _rld, _rlg6
@@ -16211,6 +16296,58 @@ def _t_displays(ck):
             w.transition_until = 0.0
             w.redisplay_ok = set()
             w.kb, w.kb_profile = {}, "DESK"
+        # hwdp's REQUEST BEGINS THE CHANGE when nothing has (hwdp U12): run
+        # alongside the integrator's hook it can beat the output poll, and
+        # the adoption then recorded focus as "not seen beginning".
+        _rdir = tempfile.mkdtemp(prefix="usher-u12-")
+        _rrf, _rap = _wmod.REDISPLAY_FILE, Watcher._adopt_profile
+        _rlg12 = _wmod.logline
+        _said12, _froze12, _adopted12 = [], [], []
+        try:
+            _wmod.REDISPLAY_FILE = os.path.join(_rdir, "redisplay")
+            _wmod.logline = _said12.append
+            Watcher._adopt_profile = lambda self, p, why: \
+                _adopted12.append(p)
+            w._freeze_focus = _froze12.append
+
+            def _ask12(prof, changing):
+                with open(_wmod.REDISPLAY_FILE, "w") as f:
+                    f.write(prof + "\n")
+                w.changing_until = _time.time() + 30 if changing else 0.0
+                w.transition_until = 0.0
+                del _said12[:], _froze12[:], _adopted12[:]
+                return w._take_redisplay()
+            w.kb_profile = "DESK"
+            _r12 = _ask12("NEWDESK", False)
+            ck("a-request-ahead-of-the-poll-begins-the-change",
+               _r12 == "NEWDESK" and _adopted12 == ["NEWDESK"]
+               and w.changing_until > _time.time() and len(_froze12) == 1
+               and any("displays changing (hwdp)" in m for m in _said12))
+            _ask12("NEWDESK", True)
+            ck("a-request-during-a-change-does-not-begin-it-again",
+               _adopted12 == ["NEWDESK"] and _froze12 == []
+               and not any("displays changing" in m for m in _said12))
+            _ask12("DESK", False)
+            ck("a-request-for-the-loaded-desk-begins-nothing",
+               _adopted12 == [] and _froze12 == [])
+            # under ANOTHER hold (a map sweep, a quiet start) the loaded
+            # desk is re-placed, and that is not a display change beginning
+            with open(_wmod.REDISPLAY_FILE, "w") as f:
+                f.write("DESK\n")
+            w.changing_until = 0.0
+            w.transition_until = _time.time() + 30
+            del _said12[:], _froze12[:], _adopted12[:]
+            w._take_redisplay()
+            ck("a-request-for-the-loaded-desk-under-a-hold-begins-nothing",
+               _adopted12 == ["DESK"] and _froze12 == []
+               and w.changing_until == 0.0)
+        finally:
+            _wmod.REDISPLAY_FILE, Watcher._adopt_profile = _rrf, _rap
+            _wmod.logline = _rlg12
+            w.__dict__.pop("_freeze_focus", None)
+            w.changing_until = w.transition_until = 0.0
+            w.focus_frozen = None
+            shutil.rmtree(_rdir, ignore_errors=True)
         # THE CAPTURE LOOP POLLS IT, or a waiting re-place waits for ever
         # (until a later desk change replaced it). Asserted on the source,
         # since driving the loop needs a live compositor.
@@ -18143,10 +18280,14 @@ def _focus_back_cells(ck, w, V, S):
             return time.time() - _t
         ck("the-tick-is-short-when-hwdp-has-asked-during-a-change",
            _napped(True, False) < 0.5)
-        ck("the-tick-is-a-second-outside-a-change",
-           _napped(False, False) >= 0.9)
+        # AND OUTSIDE ONE (hwdp U12): run alongside, the request can beat
+        # the output poll that would have begun the change
+        ck("the-tick-is-short-when-hwdp-asks-before-a-change-is-seen",
+           _napped(False, False) < 0.5)
         # with NO request outstanding, so only the wait can cut it short
         _seen["redisplay"] = engine.store_mtime(engine.REDISPLAY_FILE)
+        ck("the-tick-is-a-second-outside-a-change",
+           _napped(False, False) >= 0.9)
         ck("the-tick-is-short-while-a-re-place-waits-for-the-grid",
            _napped(False, True) < 0.5)
         ck("the-tick-is-a-second-during-a-change-nobody-asked-about",

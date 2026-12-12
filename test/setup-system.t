@@ -131,12 +131,17 @@ env HOME="$U" PREFIX="$U/.local" XDG_BIN_HOME="$U/.local/bin" \
   USHER_SKIP_BUILD=1 NO_COLOR=1 \
   sh "$HERE/setup.sh" install >/dev/null 2>&1 || fail "user install errored"
 [ -L "$U/.local/bin/usher" ] || fail "fixture: no user-mode link to switch"
-[ -L "$U/.config/hwdp/hooks/changed.d/40-usher" ] \
+[ -L "$U/.config/hwdp/hooks/changed.d/40-usher_alongside" ] \
   || fail "fixture: no hwdp hook to repoint"
 # THE TRAY'S VENV, which must SURVIVE the switch: it is a systemd --user unit,
 # per-user by nature, and it calls `usher` by name so it keeps working against
 # the system copy.
 mkdir -p "$U/.local/share/usher/venv-indicator/bin"
+# THE OLD HOOK NAME, as a box installed before hwdp U12 carries it: the
+# switch must end with the new name at /opt and the old one GONE, or hwdp
+# runs the hook twice per edge.
+_chd=$U/.config/hwdp/hooks/changed.d
+mv "$_chd/40-usher_alongside" "$_chd/40-usher"
 # A compositor autostart naming the user copy by ABSOLUTE path: the file the
 # switch must NAME and must not EDIT.
 printf 'session_restore = $HOME/.local/bin/usher-mgr watch\n' \
@@ -188,7 +193,7 @@ _unread=$(find "$D/opt/usher/" ! -type l ! -perm -0004 -print | head -1)
 # is invisible to `! -e` alone, which is how this assertion passed over a
 # planted install that had just created one. The same pair is why
 # _user_copies tests both.
-_uhk=$H/.config/hwdp/hooks/changed.d/40-usher
+_uhk=$H/.config/hwdp/hooks/changed.d/40-usher_alongside
 { [ ! -e "$_uhk" ] && [ ! -L "$_uhk" ]; } \
   || fail "a system install wrote a per-user hwdp hook"
 [ ! -e "$H/.local" ] || fail "a system install wrote into the caller's ~/.local"
@@ -413,10 +418,12 @@ done
 # THE hwdp HOOK IS REPOINTED, NOT LEFT DANGLING. usher created that link, and
 # hwdp's runner SKIPS a dangling hook SILENTLY, so the cost of getting this
 # wrong is every monitor-set re-placement with nothing saying why.
-[ "$(readlink "$U/.config/hwdp/hooks/changed.d/40-usher")" \
+[ "$(readlink "$U/.config/hwdp/hooks/changed.d/40-usher_alongside")" \
   = /opt/usher/share/hooks/hwdp-changed ] \
   || fail "the hwdp hook was not repointed at the system payload: \
-$(readlink "$U/.config/hwdp/hooks/changed.d/40-usher")"
+$(readlink "$U/.config/hwdp/hooks/changed.d/40-usher_alongside")"
+{ [ ! -e "$_chd/40-usher" ] && [ ! -L "$_chd/40-usher" ]; } \
+  || fail "the switch left usher's old 40-usher hook (it would run twice)"
 
 # THE AUTOSTART IS NAMED AND NOT EDITED. It is the user's (or their
 # integrator's) file, and it names the removed command by ABSOLUTE path, so the
@@ -532,7 +539,7 @@ mkdir -p "$T/stub2" "$F/.config/hwdp/hooks/changed.d"
 printf '#!/bin/sh\necho "fresh:x:%s:%s::%s:/bin/sh"\n' \
   "$(id -u)" "$(id -g)" "$F" >"$T/stub2/getent"
 chmod +x "$T/stub2/getent"
-FH=$F/.config/hwdp/hooks/changed.d/40-usher
+FH=$F/.config/hwdp/hooks/changed.d/40-usher_alongside
 _fresh() { env HOME="$H" PATH="$T/stub2:$T/stub:$PATH" SUDO_USER=fresh \
   DESTDIR="$D" USHER_SKIP_BUILD=1 NO_COLOR=1 \
   sh "$HERE/setup.sh" "$@" 2>&1; }
@@ -593,7 +600,7 @@ done
 # proves it: a system uninstall that took it would break a running tray.
 [ -d "$U/.local/share/usher/venv-indicator" ] \
   || fail "a system uninstall reached into a user's files"
-[ -L "$U/.config/hwdp/hooks/changed.d/40-usher" ] \
+[ -L "$U/.config/hwdp/hooks/changed.d/40-usher_alongside" ] \
   || fail "a system uninstall removed a user's hwdp hook"
 
 pass "flag guard, closed tree, final-path links, the switch, the venv shebang"

@@ -25,7 +25,7 @@ for _a in usher usher-mgr; do
 done
 # XDG_CONFIG_HOME is sandboxed too: the hwdp display-change hook lands under it,
 # and a test must never reach into the real ~/.config to place one.
-HOOK=$CFG/hwdp/hooks/changed.d/40-usher
+HOOK=$CFG/hwdp/hooks/changed.d/40-usher_alongside
 run() {
   env HOME="$H" PREFIX="$T" XDG_BIN_HOME="$BIN" XDG_DATA_HOME="$SHR" \
     XDG_CONFIG_HOME="$CFG" USHER_VENV="$VENV" USHER_SKIP_BUILD=1 NO_COLOR=1 \
@@ -71,6 +71,24 @@ run hooks >/dev/null 2>&1 || fail "hooks is not idempotent"
 rm -f "$HOOK"
 run install >/dev/null 2>&1 || fail "second install errored"
 [ -e "$HOOK" ] || fail "install did not adopt an existing hwdp hook root"
+
+# THE OLD NAME IS RETIRED (hwdp U12): `40-usher` became `40-usher_alongside`,
+# and hwdp runs every executable in the dir, so leaving usher's old link would
+# run the hook TWICE per edge. A link of usher's goes; a user's own stays.
+OLDH=$CFG/hwdp/hooks/changed.d/40-usher
+ln -sfn "$SHR/usher/share/hooks/hwdp-changed" "$OLDH"
+_ck=$(run check 2>&1) && fail "check passed with the old hook name linked"
+echo "$_ck" | grep -q "old hook name" \
+  || fail "check did not name the old hook name: $_ck"
+run hooks >/dev/null 2>&1 || fail "hooks errored over an old link"
+{ [ ! -e "$OLDH" ] && [ ! -L "$OLDH" ]; } \
+  || fail "hooks left usher's old 40-usher link (the hook would run twice)"
+[ -e "$HOOK" ] || fail "retiring the old name lost the new one"
+ln -sfn /bin/true "$OLDH"
+run hooks >/dev/null 2>&1 || fail "hooks errored over a user's own link"
+[ "$(readlink "$OLDH")" = /bin/true ] \
+  || fail "hooks removed a 40-usher link that was the user's, not usher's"
+rm -f "$OLDH"
 
 # uninstall: the console-script + man symlinks and the hook are removed
 run uninstall >/dev/null 2>&1 || fail "uninstall errored"

@@ -665,6 +665,12 @@ def panel_map(fresh=False):
     return out
 
 
+# How long a display change may hold learning, and wait for the desk's grid,
+# before it gives up and acts on what is there. The reasoning is at its main
+# use, watch.DOCK_HOLD; it is defined here because `display-changed` with no
+# daemon waits for the grid by the same bound.
+DOCK_HOLD = float(os.environ.get("USHER_DOCK_HOLD", 20))
+
 # The desk's surface map, cached like the panel map and for the same reason.
 SURFACE_TTL = 5.0
 _SURFACES = {"map": None, "why": "", "at": 0.0, "default": None}
@@ -692,6 +698,33 @@ def desk_grid():
     if len(g) == 2 and all(x.isdigit() for x in g):
         return int(g[0]), int(g[1])
     return None
+
+
+def wait_for_grid(want, outputs, bound, step=0.1, sleep=time.sleep,
+                  clock=time.time):
+    """Wait until the compositor's grid is `want` on every output, for at
+    most `bound` seconds. True when it got there (or nothing is declared),
+    False when the bound passed. `outputs` is a callable listing them; one
+    that raises reads as "not yet", since a compositor laying out a dock
+    can be slow to answer and that is not evidence of a grid.
+
+    WHAT `display-changed` DOES WITH NO DAEMON (hwdp U12): run alongside
+    the integrator's hook, it starts before that hook has set the grid, and
+    a restore then would put every window owed a cell the new grid adds on
+    the cells the old one has. It waits for the GRID, not for a change, so
+    an older hwdp running it after the hook finds the grid there at once."""
+    if not want:
+        return True
+    end = clock() + bound
+    while True:
+        try:
+            if grid_settled(outputs(), want):
+                return True
+        except Exception:                                  # noqa: BLE001
+            pass
+        if clock() >= end:
+            return False
+        sleep(step)
 
 
 def grid_settled(outputs, want):
@@ -10091,6 +10124,10 @@ def do_display_changed():
             logline(f"display-changed: cannot ask the daemon: {e}")
     logline(f"display changed: profile {was or '(none)'} -> {now}; "
             "no daemon, restoring here")
+    want = desk_grid()
+    if not wait_for_grid(want, lambda: ipc().list_outputs(), DOCK_HOLD):
+        logline(f"display-changed: the {want[0]}x{want[1]} grid never "
+                "arrived, so restoring against the one there is")
     try:
         do_restore(dry=False)
     except Exception as e:

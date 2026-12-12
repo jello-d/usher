@@ -164,11 +164,36 @@ _hook_dir() { echo "${XDG_CONFIG_HOME:-$HOME/.config}/hwdp/hooks/changed.d"; }
 # Numeric prefix because hwdp runs the dir as a sorted glob and placement must
 # come LAST: restoring windows before the outputs are configured and the
 # compositor runtime is applied would place them against the old geometry.
-_hook_dst() { echo "$(_hook_dir)/40-usher"; }
+# THE `_alongside` SUFFIX IS hwdp's CONTRACT (its 917a7bb, usher U12): such a
+# hook starts as the edge BEGINS, beside the ordered ones, instead of after
+# them, so usher is told as soon as hwdp knows the desk and waits only for
+# the grid (the daemon's own bounded wait), not for the integrator's whole
+# hook. An older hwdp runs it in name order, i.e. last, as before. THE NAME
+# IS USHER'S TO CHOOSE because the link is usher's to make (tackup's hwdp
+# module says so), so the rename lives here and not in the integrator.
+HOOK_NAME=40-usher_alongside
+# THE NAME IT HAD, retired wherever the new one is made: hwdp runs every
+# executable in the dir, so leaving it would run the hook TWICE per edge, two
+# `display-changed` racing over one marker. Only a link of USHER'S is
+# removed (one naming a usher payload's hook); a user's own is said.
+OLD_HOOK_NAME=40-usher
+_hook_dst() { echo "$(_hook_dir)/$HOOK_NAME"; }
+
+# _retire_old_hook DIR: drop DIR/40-usher when it is usher's own link.
+_retire_old_hook() {
+  _roh=$1/$OLD_HOOK_NAME
+  [ -L "$_roh" ] || return 0
+  case $(readlink "$_roh") in
+  */share/hooks/hwdp-changed)
+    rm -f -- "$_roh"
+    echo "$PKG: retired the old hook name $_roh (now $HOOK_NAME)" ;;
+  esac
+}
 
 do_hooks() {
   mkdir -p "$(_hook_dir)"
   ln -sfn "$(_hook_src)" "$(_hook_dst)"
+  _retire_old_hook "$(_hook_dir)"
   echo "$PKG: display-change hook -> $(_hook_dst)"
 }
 # RELATIVE paths (manN/name.N), listed from the SOURCE because that is the one
@@ -435,7 +460,8 @@ _login_hook() {
   esac
   _hld=$_hlh/.config/hwdp/hooks/changed.d
   [ -d "$_hld" ] || return 1
-  _hll=$_hld/40-usher
+  _retire_old_hook "$_hld"
+  _hll=$_hld/$HOOK_NAME
   _hlt=$_payt/share/hooks/hwdp-changed
   if [ -L "$_hll" ]; then
     case $(readlink "$_hll") in
@@ -487,12 +513,14 @@ _mode_switch() {
   # SILENTLY SKIPS a dangling hook, so the cost would be every monitor-set
   # re-placement with nothing anywhere saying why. Only a link into the payload
   # this install removed is touched; one a user pointed elsewhere is theirs.
-  _uh=$_lh/.config/hwdp/hooks/changed.d/40-usher
-  case $(readlink "$_uh" 2>/dev/null) in
-  "$_lh/.local/share/$PKG"/share/hooks/hwdp-changed)
-    ln -sfn "$_payt/share/hooks/hwdp-changed" "$_uh"
-    echo "$PKG: repointed $_uh at the system payload" ;;
-  esac
+  for _uh in "$_lh/.config/hwdp/hooks/changed.d/$HOOK_NAME" \
+             "$_lh/.config/hwdp/hooks/changed.d/$OLD_HOOK_NAME"; do
+    case $(readlink "$_uh" 2>/dev/null) in
+    "$_lh/.local/share/$PKG"/share/hooks/hwdp-changed)
+      ln -sfn "$_payt/share/hooks/hwdp-changed" "$_uh"
+      echo "$PKG: repointed $_uh at the system payload" ;;
+    esac
+  done
   # A FILE THAT NAMES THE OLD PATH IS SAID, NEVER EDITED: it is the user's (or
   # their integrator's), and an installer that rewrites somebody's compositor
   # config is worse than a stale line.
@@ -601,7 +629,7 @@ do_install() {
       # root's home.
       # shellcheck disable=SC2088
       echo "$PKG:   ln -sfn $_payt/share/hooks/hwdp-changed" \
-        "~/.config/hwdp/hooks/changed.d/40-usher" >&2
+        "~/.config/hwdp/hooks/changed.d/$HOOK_NAME" >&2
     fi
     _login_reload
     return 0
@@ -778,6 +806,8 @@ do_uninstall() {
   # THE HOOK IS PER-USER CONFIG, so as root it would look under /root and find
   # nothing: every user's own link is theirs to drop.
   [ "$_MODE" = user ] && _rmln "$(_hook_src)" "$(_hook_dst)" || :
+  [ "$_MODE" = user ] && _rmln "$(_hook_src)" \
+    "$(_hook_dir)/$OLD_HOOK_NAME" || :
   for _a in $APPS; do _rmln "$_venvt/bin/$_a" "$_bin/$_a"; done
   _man_rel | while IFS= read -r _r; do
     _rmln "$_payt/man/$_r" "$_man/$_r"; done
@@ -883,12 +913,13 @@ _check_system() {
     # runner skips in silence.
     _chd=$_lh/.config/hwdp/hooks/changed.d
     if [ -d "$_chd" ]; then
-      if [ "$(readlink "$_chd/40-usher" 2>/dev/null)" \
-           = "$_payt/share/hooks/hwdp-changed" ] || [ -e "$_chd/40-usher" ]
+      if [ "$(readlink "$_chd/$HOOK_NAME" 2>/dev/null)" \
+           = "$_payt/share/hooks/hwdp-changed" ] || [ -e "$_chd/$HOOK_NAME" ]
       then ok "the hwdp display-change hook is linked for $SUDO_USER"
-      else bad "no working hwdp hook at $_chd/40-usher, so a display" \
+      else bad "no working hwdp hook at $_chd/$HOOK_NAME, so a display" \
              "change is noticed only by the polling backstop; run:" \
              "install --system (as root, with SUDO_USER set)"; fi
+      _old_hook_bad "$_chd"
     fi ;;
   esac
   if [ -x "$VENV/bin/python" ] \
@@ -981,6 +1012,17 @@ print(v, d)' 2>/dev/null) || _age="unknown could not ask"
   else
     warn "hwdp present but no display-change hook; run: setup.sh hooks"
   fi
+  [ -d "$(_hook_dir)" ] && _old_hook_bad "$(_hook_dir)" || :
+}
+
+# _old_hook_bad DIR: FAIL when usher's link still sits under its old name,
+# since hwdp then runs the hook twice per edge.
+_old_hook_bad() {
+  case $(readlink "$1/$OLD_HOOK_NAME" 2>/dev/null) in
+  */share/hooks/hwdp-changed)
+    bad "the old hook name $1/$OLD_HOOK_NAME is still linked, so hwdp" \
+      "runs usher's hook twice per display change; run: install" ;;
+  esac
 }
 
 # --- paths: the ONE declaration of every root this package owns --------------
