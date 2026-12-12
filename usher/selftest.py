@@ -16365,7 +16365,7 @@ def _t_displays(ck):
                     self.w = 3840
 
                 def list_outputs(self):
-                    return [{"name": "DP-7", "geometry": {
+                    return [{"name": "eDP-1", "geometry": {
                         "x": 0, "y": 0, "width": self.w,
                         "height": 6000 - self.w},
                         "workspace": {"grid_width": 2, "grid_height": 2}}]
@@ -16395,6 +16395,22 @@ def _t_displays(ck):
             w._poll_surfaces(_rs)
             ck("an-edit-once-settled-still-sweeps",
                _swept3 == [1, 1] and _pinned[-1] == "surface map changed")
+            # A MAP THAT DESCRIBES ANOTHER DESK IS NOT AN EDIT: hwdp reads
+            # the connectors itself, so at a dock its map names the new
+            # monitors before the compositor has them (hwdp U10)
+            _sweep_before = list(_swept3)
+            _sm[0] = (dict(_s4, new={"output": "DP-8", "workspace": [0, 0],
+                                     "pos": [0, 0], "size": [10, 10]}), "")
+            w._poll_surfaces(_rs)
+            ck("a-map-naming-an-output-not-yet-there-is-not-an-edit",
+               _swept3 == _sweep_before)
+            _sm[0] = (dict(_s4, x=_s4["comms"]), "")
+            engine.profile_id = lambda *a, **k: (
+                "OTHER" if k.get("fresh") else "DESK")
+            w._poll_surfaces(_rs)
+            ck("a-map-for-a-desk-hwdp-has-moved-to-is-not-an-edit",
+               _swept3 == _sweep_before)
+            engine.profile_id = lambda *a, **k: "DESK"
             Watcher._follow_pins = _rfp
         finally:
             (engine.surface_map, engine.surface_default,
@@ -17860,6 +17876,54 @@ def _focus_back_cells(ck, w, V, S):
         w._placer_step()
         ck("a-re-place-gives-focus-back-through-the-placer",
            w.place_sock.focused == [5])
+        # A DISPLAY CHANGE IS SEEN BEGINNING WHATEVER HOLD IS IN FORCE: a
+        # surface-map sweep's hold swallowed a dock's beginning, with no
+        # line and no focus snapshot (hwdp U10)
+        _wb = type(w)(launch=False)
+        _frz, _said2 = [], []
+        _wb._freeze_focus = lambda at: _frz.append(at)
+        _wb.transition_until = time.time() + 5      # a sweep's hold
+        _rl2 = _wmod_focus.logline
+        try:
+            _wmod_focus.logline = _said2.append
+            _wb._begin_transition("outputs polled: +DP-8")
+            _n1 = len(_frz)
+            _wb._begin_transition("outputs polled: +DP-11")
+        finally:
+            _wmod_focus.logline = _rl2
+        ck("a-change-is-seen-beginning-under-another-hold",
+           _n1 == 1 and any("displays changing" in m for m in _said2))
+        ck("a-change-in-force-is-only-extended", len(_frz) == 1)
+        # AND ONE NOT SEEN BEGINNING STILL GETS ITS OWN FOCUS RECORD, so an
+        # earlier change's is never read as this one's
+        _wa = type(w)(launch=False)
+        _frz2 = []
+        _wa._freeze_focus = lambda at: _frz2.append(at)
+        _wa.place_sock = _FS([])
+        _ras = (engine.desk_grid, engine.surface_map, engine.panel_map,
+                _wmod_focus.load_knowledge, type(w)._finish_adopt,
+                engine.take_snapshot)
+        try:
+            engine.desk_grid = lambda: None
+            engine.surface_map = lambda fresh=False: ({}, "")
+            engine.panel_map = lambda fresh=False: {}
+            engine.take_snapshot = lambda *a, **k: None
+            _wmod_focus.load_knowledge = lambda p=None: {}
+            type(w)._finish_adopt = lambda self, *a, **k: None
+            _wmod_focus.logline = lambda m: None
+            _wa.focus_frozen = None
+            _wa._adopt_profile("X", "test")
+            _missed = len(_frz2)
+            _wa.focus_frozen = (5, time.time())
+            _wa._adopt_profile("Y", "test")
+        finally:
+            (engine.desk_grid, engine.surface_map, engine.panel_map,
+             _wmod_focus.load_knowledge, type(w)._finish_adopt,
+             engine.take_snapshot) = _ras
+            _wmod_focus.logline = _rl2
+        ck("a-change-not-seen-beginning-records-focus-at-the-re-place",
+           _missed == 1)
+        ck("a-change-seen-beginning-keeps-its-own-record", len(_frz2) == 1)
         # A WINDOW NAMED AFTER PLACE MODE IS LEFT WHERE IT OPENED, AND SAYS
         # SO: that refusal left no line (dragonfly 2026-12-11 20:02)
         _wl = type(w)(launch=False)

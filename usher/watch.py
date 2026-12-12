@@ -2519,6 +2519,24 @@ class Watcher:
             prof = engine.profile_id()
         except Exception:                                  # noqa: BLE001
             return
+        # A MAP THAT DESCRIBES ANOTHER DESK IS NOT AN EDIT EITHER. hwdp reads
+        # the connectors itself, so its map can change before the
+        # compositor's outputs do (dragonfly 2026-12-11 20:30, a dock: the
+        # map named the new monitors a second before wayfire had them, and
+        # was swept as an edit). So a changed map counts only when every
+        # output it names is one the compositor has, and when hwdp, asked
+        # afresh, still names the loaded desk.
+        if not unsettled and geo is not None:
+            names = {g[0] for g in geo}
+            if any(sl.get("output") not in names for sl in m.values()):
+                unsettled = True
+        if not unsettled and sig != self.surface_sig \
+                and self.surface_sig is not None:
+            try:
+                if engine.profile_id(fresh=True) != self.kb_profile:
+                    unsettled = True
+            except Exception:                              # noqa: BLE001
+                unsettled = True
         with self.lock:
             if unsettled:
                 self.surface_sig, self.surface_sig_for = sig, prof
@@ -3032,10 +3050,18 @@ class Watcher:
         `current.json` written mid-collapse would teach a brand-new desk the
         collapse as its starting layout, which is the one state that cannot be
         relearned by waiting."""
+        # A CHANGE ALREADY IN FORCE is a display change (`changing_until`),
+        # not any hold: a hold from a surface-map sweep or a quiet start is
+        # not a dock, and reading it as one swallowed this beginning whole,
+        # with no line and no focus snapshot (hwdp U10, dragonfly 2026-12-11
+        # 20:30: hwdp's map changed a second before the outputs did).
         with self.lock:
-            self.changing_until = time.time() + DOCK_HOLD
-        if self._in_transition():
-            self.transition_until = time.time() + DOCK_HOLD
+            now = time.time()
+            changing = self.changing_until > now
+            self.changing_until = now + DOCK_HOLD
+        if changing:
+            self.transition_until = max(self.transition_until,
+                                        now + DOCK_HOLD)
             return
         self.transition_until = time.time() + DOCK_HOLD
         logline(f"displays changing ({why}): holding capture for "
@@ -3191,6 +3217,16 @@ class Watcher:
         changed under a window that was already settled, so its slot is new
         information". Overloading the first would have made its own meaning
         unreadable."""
+        # A CHANGE NOT SEEN BEGINNING still gets its own focus record, so
+        # the one from an EARLIER change is never read as this one's (hwdp
+        # U10). Taken now, from focus at least FOCUS_SETTLE old, which is
+        # the best evidence left once the beginning was missed.
+        with self.lock:
+            missed = self.focus_frozen is None
+        if missed:
+            logline("this display change was not seen beginning; "
+                    "recording focus now")
+            self._freeze_focus(time.time())
         # THE THREE QUESTIONS FOR hwdp, ASKED AT ONCE. Each is a subprocess
         # (70, 125 and 160ms measured on dragonfly) and none needs another's
         # answer, so serially they were a third of a second of a dock the
