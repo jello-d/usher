@@ -2424,6 +2424,7 @@ class Watcher:
                     self._poll_surfaces(cap)
                 if not self._in_transition():
                     self._sources_due()
+                self._seed_focus(cap)
                 self._write_status()
                 pollstreak = 0
             except Exception as e:                         # noqa: BLE001
@@ -3096,6 +3097,32 @@ class Watcher:
                 f"{DOCK_HOLD:.0f}s")
         self._freeze_focus(time.time())
 
+    def _seed_focus(self, sock):
+        """Record where focus is when NOTHING has been recorded yet, by
+        asking the compositor. Never during a display change, when the
+        answer is the focus the change moved.
+
+        FOCUS WAS ONLY EVER RECORDED FROM EVENTS, so a window focused before
+        the worker could place it on an output (out_sizes empty) or before it
+        subscribed left no record at all, and the first undock had nothing to
+        give focus back to (hwdp U11, dragonfly 2026-12-11 21:19: the user's
+        window focused since login, no focus event, "none recorded")."""
+        with self.lock:
+            if self.focus_log or self.changing_until > time.time():
+                return
+        if not self.out_sizes:
+            return
+        try:
+            v = sock.get_focused_view()
+        except Exception:                                  # noqa: BLE001
+            return
+        if not isinstance(v, dict) or v.get("id") is None:
+            return
+        with self.lock:
+            if self.focused is None:
+                self.focused = v.get("id")
+        self._note_focus(v)
+
     def _note_focus(self, v):
         """Record where the focused view is. A view with no known output (a
         parked one) records nothing."""
@@ -3116,11 +3143,20 @@ class Watcher:
             recs = list(self.focus_log)
         p = engine.focus_before(recs, at)
         engine.publish_focus(p, int(at * 1000))
+        # SEEN, EVEN WITH NOTHING TO RECORD: (None, at) says this change
+        # began and no focus was known before it, which is different from a
+        # change nobody saw begin (focus_frozen None). Read as the second,
+        # the re-place recorded the focus wayfire had ALREADY moved and gave
+        # it "back" (hwdp U11, dragonfly 2026-12-11 21:19, Signal).
         with self.lock:
-            self.focus_frozen = (p[3], at) if p is not None else None
+            self.focus_frozen = (p[3] if p is not None else None, at)
         if p is not None:
             logline(f"focus before the change: {p[0]} "
                     f"{p[1]:.2f},{p[2]:.2f} view {p[3]}")
+        else:
+            logline(f"focus before the change: none recorded ({len(recs)} "
+                    f"focus record(s), none before it); focus will be "
+                    f"left alone")
 
     def _owe_focus(self):
         """Arm the focus-back for the re-place just started. The view is the
@@ -3131,7 +3167,10 @@ class Watcher:
         with self.lock:
             fr, self.focus_frozen = self.focus_frozen, None
             self.focus_kept = 0.0
-            vid = fr[0] if fr and fr[1] >= now - 600 else self.focused
+            # A CHANGE SEEN BEGINNING WITH NO FOCUS BEFORE IT owes nothing:
+            # the focus now is the one the change moved (an undock hands it
+            # to a surviving output), never the person's.
+            vid = (fr[0] if fr and fr[1] >= now - 600 else self.focused)
             self.focus_owed = ({"vid": vid, "until": now + FOCUS_BACK_CAP}
                                if vid is not None else None)
 

@@ -17987,6 +17987,78 @@ def _focus_back_cells(ck, w, V, S):
         ck("a-change-not-seen-beginning-records-focus-at-the-re-place",
            _missed == 1)
         ck("a-change-seen-beginning-keeps-its-own-record", len(_frz2) == 1)
+        # A CHANGE SEEN BEGINNING WITH NO FOCUS RECORDED IS SAID, and owes
+        # nothing: the focus at the re-place is the one the change moved
+        # (hwdp U11, an undock handing focus to Signal)
+        _wf = type(w)(launch=False)
+        _said3 = []
+        _rpf = engine.publish_focus
+        try:
+            _wmod_focus.logline = _said3.append
+            engine.publish_focus = lambda *a, **k: None
+            _wf._freeze_focus(time.time())
+        finally:
+            _wmod_focus.logline = _rl2
+            engine.publish_focus = _rpf
+        ck("a-change-with-no-focus-recorded-says-so",
+           _wf.focus_frozen is not None and _wf.focus_frozen[0] is None
+           and any("none recorded" in m for m in _said3))
+        _wf.focused = 59
+        _wf._owe_focus()
+        ck("a-change-seen-with-no-focus-before-it-owes-nothing",
+           _wf.focus_owed is None)
+        # ...and the re-place does not take it for a change nobody saw begin
+        _wf2 = type(w)(launch=False)
+        _frz3 = []
+        _wf2._freeze_focus = lambda at: _frz3.append(at)
+        _wf2.place_sock = _FS([])
+        try:
+            engine.desk_grid = lambda: None
+            engine.surface_map = lambda fresh=False: ({}, "")
+            engine.panel_map = lambda fresh=False: {}
+            engine.take_snapshot = lambda *a, **k: None
+            _wmod_focus.load_knowledge = lambda p=None: {}
+            type(w)._finish_adopt = lambda self, *a, **k: None
+            _wmod_focus.logline = lambda m: None
+            _wf2.focus_frozen = (None, time.time())
+            _wf2._adopt_profile("Z", "test")
+        finally:
+            (engine.desk_grid, engine.surface_map, engine.panel_map,
+             _wmod_focus.load_knowledge, type(w)._finish_adopt,
+             engine.take_snapshot) = _ras
+            _wmod_focus.logline = _rl2
+        ck("a-change-seen-with-nothing-recorded-is-not-a-missed-one",
+           _frz3 == [])
+        # FOCUS IS SEEDED FROM THE COMPOSITOR when none was recorded, so a
+        # window focused since login is known at the first undock
+        class _FV:
+            def __init__(self, v):
+                self.v, self.n = v, 0
+
+            def get_focused_view(self):
+                self.n += 1
+                return self.v
+        _ws = type(w)(launch=False)
+        _ws.out_sizes = {"DP-9": (2560, 1440)}
+        _fv = _FV(V(23, "DP-9", 80, 100, 800, 600))
+        _ws._seed_focus(_fv)
+        ck("focus-is-seeded-when-none-was-recorded",
+           len(_ws.focus_log) == 1 and _ws.focused == 23)
+        _ws._seed_focus(_fv)
+        ck("focus-is-seeded-only-while-none-is-recorded", _fv.n == 1)
+        _ws2 = type(w)(launch=False)
+        _ws2.out_sizes = {"DP-9": (2560, 1440)}
+        _ws2.changing_until = time.time() + 20
+        _ws2._seed_focus(_fv)
+        ck("focus-is-never-seeded-during-a-display-change",
+           not _ws2.focus_log and _fv.n == 1)
+        import ast as _ast4
+        import textwrap as _tw4
+        ck("the-capture-loop-seeds-focus",
+           any(isinstance(c, _ast4.Call)
+               and getattr(c.func, "attr", "") == "_seed_focus"
+               for c in _ast4.walk(_ast4.parse(_tw4.dedent(
+                   inspect.getsource(type(w)._capture_loop))))))
         # A RE-ASK OF AN ACCOUNT IS DUE BY THE CLOCK, not only when a
         # capture happens to run: a quiet desk never made the scheduled
         # re-asks (dragonfly 2026-12-11 20:58)
