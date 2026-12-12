@@ -209,6 +209,9 @@ NAP_STEP = 0.1
 # How long a desk change waits for hwdp's answers it asked for in parallel
 # (_adopt_profile). Above the slowest one's own subprocess timeout (5s).
 ADOPT_ASK_WAIT = 6.0
+# How long the outputs' sizes must hold before a surface map that changed
+# is read as an edit rather than as a monitor still being laid out.
+SURFACE_SETTLE = 3.0
 # How often a network hold asks NetworkManager whether the network is full.
 # One bounded subprocess per tick, and only while something is held.
 NET_POLL = 2.0
@@ -618,6 +621,12 @@ class Watcher:
         # WHAT THE SURFACE MAP SAID at the last look, and for which desk:
         # an edit to the map is acted on like a desk change (_poll_surfaces)
         self.surface_sig, self.surface_sig_for = None, None
+        # the outputs' sizes as _poll_surfaces last saw them, and since when;
+        # a map is only judged once they have held (SURFACE_SETTLE).
+        self.surface_geo, self.surface_geo_at = None, 0.0
+        self.surface_fresh_owed = False
+        # pins not yet followed to a map edited while no worker was up
+        self.start_follow_due = True
         # (vid, slot key) pairs we have already SAID were refused, so the
         # standing condition is reported once per window instead of on every
         # rename. Discarded with the rest of a view's state on unmap.
@@ -787,10 +796,10 @@ class Watcher:
         # the dead ids and must be moved across before the first placement or
         # the first capture.
         self._rekey_chrome()
-        # AND A MAP EDITED WHILE NO WORKER WAS UP has moved surfaces out
-        # from under their pins: move them before the first placement.
-        with self.lock:
-            self._follow_pins("start")
+        # A MAP EDITED WHILE NO WORKER WAS UP has moved surfaces out from
+        # under their pins: followed by _poll_surfaces once the outputs have
+        # settled, never here, since a worker can start before the dock is
+        # laid out and a passing layout would rewrite the pins.
         # READ THE SAVED LAYOUT BEFORE ANYTHING CAN OVERWRITE IT. The relaunch
         # is driven by the last snapshot, and it does not run until _init_launch
         # below, eleven lines and a socket connect later. The capture loop
@@ -1278,6 +1287,12 @@ class Watcher:
         late_chance = first_look and vid in self.late_ok
         if (not self._placing_now() and not is_anchored(app, title)
                 and not late_chance and not dock_chance):
+            if first_look:
+                # SAID ONCE, at first identification: the one refusal that
+                # left no line (dragonfly 2026-12-11 20:02, an account's
+                # terminal named after place mode and never placed).
+                logline(f"identified when settled, left where it opened: "
+                        f"{app[:18]} | {title[:30]}")
             return   # settled state: only usher/include anchors are (re)placed
         if dock_chance and not renamed and not self._placing_now():
             logline(f"display changed, re-placing: {app[:18]} | "
@@ -2447,28 +2462,74 @@ class Watcher:
         across a desk change the map changes too; that is the adoption's to
         handle, and here the new map only becomes the baseline. A map that
         could not be read concludes nothing."""
+        # AND THE GRID, because a map and its grid arrive separately: a map
+        # naming a cell the grid lacks cannot be honoured until the grid
+        # has it, and nothing else re-places when the grid arrives with the
+        # map unchanged (dragonfly 2026-11-18: the 4x3 map at 20:02, the
+        # grid minutes later, and only a hand repair put the windows in).
+        grid = geo = None
+        if sock is not None:
+            try:
+                outs = sock.list_outputs()
+                grid = tuple(sorted(
+                    (o["name"], (o.get("workspace") or {}).get("grid_width"),
+                     (o.get("workspace") or {}).get("grid_height"))
+                    for o in outs))
+                geo = tuple(sorted(
+                    (o["name"], round((o.get("geometry") or {}).get(
+                        "width", 0)), round((o.get("geometry") or {}).get(
+                            "height", 0))) for o in outs))
+            except Exception:                              # noqa: BLE001
+                grid = geo = None
+        # A MAP THAT CHANGED BECAUSE THE OUTPUTS DID IS NOT AN EDIT. hwdp
+        # resolves surfaces against the outputs switched on now, so while a
+        # monitor is still being rotated or resized the map moves with it.
+        # Read as an edit, the pins were rewritten by a passing layout, which
+        # loses them (dragonfly 2026-12-11 20:01: usher started before
+        # kanshi rotated DP-7, read it as a 3840x2160 landscape, moved four
+        # pins into it, then swept the desk mid-login when the real map
+        # "changed"). So the map is only judged once the outputs' sizes have
+        # held for SURFACE_SETTLE; until then it is only the baseline.
+        now = time.time()
+        with self.lock:
+            if geo is not None and geo != self.surface_geo:
+                self.surface_geo, self.surface_geo_at = geo, now
+            unsettled = (geo is not None
+                         and now - self.surface_geo_at < SURFACE_SETTLE)
+            fresh = self.surface_fresh_owed and not unsettled
+            if unsettled:
+                self.surface_fresh_owed = True
+            elif fresh:
+                self.surface_fresh_owed = False
         try:
-            m, why = engine.surface_map()
+            m, why = engine.surface_map(fresh=fresh)
             if why:
                 return
             sig = engine.surface_sig(m, engine.surface_default())
             prof = engine.profile_id()
         except Exception:                                  # noqa: BLE001
             return
-        # AND THE GRID, because a map and its grid arrive separately: a map
-        # naming a cell the grid lacks cannot be honoured until the grid
-        # has it, and nothing else re-places when the grid arrives with the
-        # map unchanged (dragonfly 2026-11-18: the 4x3 map at 20:02, the
-        # grid minutes later, and only a hand repair put the windows in).
-        grid = None
-        if sock is not None:
-            try:
-                grid = tuple(sorted(
-                    (o["name"], (o.get("workspace") or {}).get("grid_width"),
-                     (o.get("workspace") or {}).get("grid_height"))
-                    for o in sock.list_outputs()))
-            except Exception:                              # noqa: BLE001
-                grid = None
+        with self.lock:
+            if unsettled:
+                self.surface_sig, self.surface_sig_for = sig, prof
+                if grid is not None:
+                    self.surface_grid = grid
+                return
+            start = self.start_follow_due and prof == self.kb_profile
+            if start:
+                self.start_follow_due = False
+        if start:
+            # A MAP EDITED WHILE NO WORKER WAS UP moves surfaces out from
+            # under their pins. Asked HERE, once the outputs have settled,
+            # and not at worker start, which can be before the dock is laid
+            # out (see above).
+            with self.lock:
+                n = self._follow_pins("start")
+                if n:
+                    self.transition_until = time.time() + LEARN_HOLD
+            if n:
+                logline(f"start: re-placing {self._sweep()} window(s) "
+                        f"after the pins moved")
         with self.lock:
             was, was_for = self.surface_sig, self.surface_sig_for
             self.surface_sig, self.surface_sig_for = sig, prof

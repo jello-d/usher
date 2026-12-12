@@ -16281,7 +16281,13 @@ def _t_displays(ck):
                  if hasattr(Watcher, n)}
         ck("pins-follow-at-start-desk-change-undo-and-map-change",
            len(_wsrc) == 4
-           and all("_follow_pins(" in s for s in _wsrc.values()))
+           and all("_follow_pins(" in _wsrc[n] for n in
+                   ("_adopt_profile", "_take_undo", "_poll_surfaces"))
+           and '_follow_pins("start")' in _wsrc["_poll_surfaces"])
+        # NOT AT WORKER START: a worker can start before the dock is laid
+        # out, and a passing layout rewrites the pins (dragonfly 2026-12-11)
+        ck("pins-do-not-follow-before-the-outputs-settle",
+           "_follow_pins(" not in _wsrc["run"])
         # ---- A LABEL THE GRID CANNOT PLACE YET IS KEPT ---------------------
         _s4 = {"main": {"output": "eDP-1", "workspace": [3, 0],
                         "pos": [0, 0], "size": [2880, 1800]},
@@ -16328,7 +16334,9 @@ def _t_displays(ck):
             w.surface_sig, w.surface_sig_for = None, None
             w.surface_grid = None
             w.transition_until = 0.0
+            w.start_follow_due = False
             w._poll_surfaces(_gs)
+            w.surface_geo_at -= _wmod.SURFACE_SETTLE   # the outputs held
             w._poll_surfaces(_gs)
             ck("an-unchanged-grid-sweeps-nothing", _swept3 == [])
             _gs.gw = 4
@@ -16338,6 +16346,45 @@ def _t_displays(ck):
             ck("the-new-grid-is-the-baseline", _swept3 == [1])
             w._poll_surfaces(None)
             ck("an-unreadable-grid-concludes-nothing", _swept3 == [1])
+            # A MAP THAT CHANGES WITH THE OUTPUTS IS NOT AN EDIT: a monitor
+            # still being rotated moves the map with it (dragonfly
+            # 2026-12-11 20:01, DP-7 read as landscape for a second).
+            class _RSock:
+                def __init__(self):
+                    self.w = 3840
+
+                def list_outputs(self):
+                    return [{"name": "DP-7", "geometry": {
+                        "x": 0, "y": 0, "width": self.w,
+                        "height": 6000 - self.w},
+                        "workspace": {"grid_width": 2, "grid_height": 2}}]
+            _rs, _sm = _RSock(), [(_s4, "")]
+            _pinned = []
+            _rfp = Watcher._follow_pins
+            Watcher._follow_pins = lambda self, why: (
+                _pinned.append(why) or 1)
+            engine.surface_map = lambda fresh=False: _sm[0]
+            _swept3.clear()
+            w.surface_sig, w.surface_sig_for = None, None
+            w.surface_geo, w.surface_geo_at = None, 0.0
+            w.start_follow_due = True
+            w._poll_surfaces(_rs)
+            _rs.w, _sm[0] = 2160, (dict(_s4, x=_s4["main"]), "")
+            w._poll_surfaces(_rs)
+            ck("a-map-that-moves-with-the-outputs-is-not-an-edit",
+               _swept3 == [] and _pinned == [])
+            w.surface_geo_at -= _wmod.SURFACE_SETTLE
+            w._poll_surfaces(_rs)
+            ck("pins-follow-at-start-once-the-outputs-have-held",
+               _pinned == ["start"] and _swept3 == [1]
+               and not w.start_follow_due)
+            w._poll_surfaces(_rs)
+            ck("the-start-follow-is-once", _pinned == ["start"])
+            _sm[0] = (_s4, "")
+            w._poll_surfaces(_rs)
+            ck("an-edit-once-settled-still-sweeps",
+               _swept3 == [1, 1] and _pinned[-1] == "surface map changed")
+            Watcher._follow_pins = _rfp
         finally:
             (engine.surface_map, engine.surface_default,
              engine.profile_id, Watcher._sweep, _wmod.logline) = _rps
@@ -17713,6 +17760,7 @@ def _t_focus(ck):
 def _focus_back_cells(ck, w, V, S):
     """THE FOCUS-BACK after a display-change re-place (hwdp U8): ONCE, at
     the END, only onto a window still there and on show."""
+    from . import watch as _wmod_focus
     class _FS:
         def __init__(self, views):
             self.views, self.focused = views, []
@@ -17801,6 +17849,24 @@ def _focus_back_cells(ck, w, V, S):
         w._placer_step()
         ck("a-re-place-gives-focus-back-through-the-placer",
            w.place_sock.focused == [5])
+        # A WINDOW NAMED AFTER PLACE MODE IS LEFT WHERE IT OPENED, AND SAYS
+        # SO: that refusal left no line (dragonfly 2026-12-11 20:02)
+        _wl = type(w)(launch=False)
+        _wl.st["armed_at"] = _wl.st["last_map"] = 0.0
+        _wl.deadline[77] = time.time() + 60
+        _said = []
+        _rl = _wmod_focus.logline
+        try:
+            _wmod_focus.logline = _said.append
+            _r1 = _wl._place_allowed(77, "kitty", "t", {"pos": [0, 0]},
+                                     False)
+            _r2 = _wl._place_allowed(77, "kitty", "t", {"pos": [0, 0]},
+                                     False)
+        finally:
+            _wmod_focus.logline = _rl
+        ck("a-window-identified-when-settled-is-said-once",
+           _r1 is None and _r2 is None
+           and sum("identified when settled" in m for m in _said) == 1)
         # THE CAPTURE LOOP'S TICK IS CUT SHORT while a change is in force and
         # its re-place is asked for or waiting (hwdp U9: the 1s sleep was
         # most of told-to-placed), and is the plain second otherwise.
