@@ -18888,6 +18888,21 @@ def _t_watcher(ck):
     ck("event-map-feeds-the-settle-clock", w.st["last_map"] > now - 5)
     ck("event-map-queues-for-the-placer", 11 in w.pending)
     ck("event-map-dirties-and-rolls", w.st["dirty"] and w.st["layout"])
+    # A PANEL IS NOT A WINDOW: a bar a dock starts on a new monitor, or a
+    # notification, maps a layer-shell view, and feeding the clock with it
+    # re-opened place mode at a dock just after a login.
+    w.st["last_map"] = now - 999
+    w._on_event({"event": "view-mapped",
+                 "view": {"id": 14, "app-id": "waybar", "title": "",
+                          "role": "desktop-environment"}})
+    ck("event-map-of-a-panel-does-not-feed-the-settle-clock",
+       w.st["last_map"] < now - 900 and 14 not in w.deadline
+       and 14 not in w.late_ok)
+    w._on_event({"event": "view-mapped",
+                 "view": {"id": 15, "app-id": "kitty", "title": "t",
+                          "role": "toplevel"}})
+    ck("control-event-map-of-a-toplevel-feeds-the-settle-clock",
+       w.st["last_map"] > now - 5 and 15 in w.deadline)
     # a BROWSER waits longer before being moved, because it churns its title
     # through a session restore and moving it mid-restore can drop the window
     w.pending.clear()

@@ -3937,7 +3937,15 @@ class Watcher:
             self._begin_transition(ev)
         if ev == "view-geometry-changed" and v.get("id") is not None:
             self._size_changed(v)
-        if ev == "view-mapped" and v.get("id") is not None:
+        # ONLY A WINDOW FEEDS THE PLACE CLOCK. wayfire sends view-mapped for
+        # layer-shell surfaces too (a bar, a notification: role
+        # `desktop-environment`), and a dock starts a bar on every new
+        # monitor, so a dock inside PLACE_CAP of a login re-opened place
+        # mode for IDLE_SETTLE with no window behind it (dragonfly
+        # 2026-12-15 08:39:41, 118s after the login). A view with no role
+        # is read as a toplevel, which is what one always was here.
+        if (ev == "view-mapped" and v.get("id") is not None
+                and v.get("role", "toplevel") == "toplevel"):
             self.deadline[v["id"]] = time.time() + PLACE_GRACE  # start grace
             if self._placing_now():
                 self.late_ok.add(v["id"])   # see Watcher.late_ok
