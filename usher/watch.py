@@ -2184,22 +2184,37 @@ class Watcher:
             self._guarded("unique", self._ensure_unique_sizes)
 
     def _ensure_unique_sizes(self):
-        """No two windows of one app keep the same size (engine.size_nudges).
+        """No two windows that size must tell apart keep the same size
+        (engine.nudge_scope, engine.size_nudges).
 
-        ONLY WHEN SETTLED and outside a display change: while placing,
-        windows are still arriving at their restored sizes and the size is
-        exactly what the placer is reading to tell them apart."""
-        if self._in_transition() or self._placing_now():
+        NOT DURING A DISPLAY CHANGE, when windows are parked and being
+        swept. WHILE PLACING, ONLY A WINDOW NOBODY CAN NAME YET moves: one
+        still waiting on its identity, on its account's shared fallback, or
+        placed by a guess. Those are the ones a tie keeps unnamed, and a
+        login is when ties appear: Chrome fits each restored window to one
+        screen, so two windows larger than it come back as twins (dragonfly
+        2026-12-17: 2666x1652 and 2618x1633 both restored at 2604x1511,
+        and one waited 105s to be named because this pass waited for the
+        place clock to settle). A window about to be placed, or already
+        named, keeps its size and claims it, so the unnamed twin gives
+        way."""
+        if self._in_transition():
             self.size_prev = {}
             return
+        placing = self._placing_now()
         with self.lock:
-            if self.pending:
-                return
+            due = set(self.pending)
         sock = self.place_sock
         views = [v for v in self._live_views() if not is_transient(v)]
         if not views:
             return
-        plan = engine.size_nudges(views, self.size_prev, self.size_tried)
+        scope = set(engine.nudge_scope(views, identity))
+        within = [v for v in views if v.get("id") in scope]
+        fixed = {v.get("id") for v in within
+                 if v.get("id") in due
+                 or (placing and not self._unnamed(v))}
+        plan = engine.size_nudges(within, self.size_prev, self.size_tried,
+                                  fixed)
         self.size_prev = {
             v.get("id"): (int(round(v["geometry"]["width"])),
                           int(round(v["geometry"]["height"])))
@@ -2218,6 +2233,16 @@ class Watcher:
                     f"{int(g['width'])}x{int(g['height'])} -> {w}x{h}: "
                     f"{app_of(v)[:18]} | {engine.log_title(v)[:30]}")
             self._resized_for_source(v)
+
+    def _unnamed(self, v):
+        """Can nobody say which window this is yet? Pending (no identity),
+        on its account's shared fallback, or placed from a guess."""
+        if engine.unidentified(v):
+            return True
+        if engine.shared_ident(app_of(v), identity(v), engine.source_of(v)):
+            return True
+        with self.lock:
+            return v.get("id") in self.seeded_as
 
     def _resized_for_source(self, v):
         """Usher changed the size of `v`: if it is another account's window,

@@ -4095,7 +4095,7 @@ NUDGE_STEPS = ((-6, 0), (0, -6), (-12, 0), (0, -12), (-6, -6), (-18, 0),
 # five windows of one size still each find a free one.
 
 
-def size_nudges(views, prev, tried):
+def size_nudges(views, prev, tried, fixed=()):
     """Make every window's size unique within its app: [(vid, (w, h))] to
     resize. PURE.
 
@@ -4117,7 +4117,9 @@ def size_nudges(views, prev, tried):
 
     THE OLDEST WINDOW KEEPS ITS SIZE (lowest view id), and a window that
     cannot be nudged (fullscreen, tiled, sticky, minimized, or ALREADY
-    NUDGED once) still claims its size, so the movable one gives way.
+    NUDGED once, or in `fixed`) still claims its size, so the movable one
+    gives way. `fixed` is the daemon's: a window it must not resize right
+    now (one about to be placed, or one already named while placing).
 
     A WINDOW WHOSE SIZE HAS NOT HELD TAKES NO PART AT ALL: it neither moves
     nor claims. Chrome opens a new window at the size of the last one, and
@@ -4138,6 +4140,7 @@ def size_nudges(views, prev, tried):
             continue
         movable = not (v.get("fullscreen") or v.get("sticky")
                        or v.get("minimized") or v.get("tiled-edges")
+                       or v.get("id") in fixed
                        or any(t[0] == v.get("id") for t in tried))
         groups.setdefault((v.get("app-id") or "").lower(), []).append(
             (v.get("id"), size, movable))
@@ -4152,6 +4155,47 @@ def size_nudges(views, prev, tried):
             if cand and cand != size:
                 out.append((vid, cand))
             taken.append(cand or size)
+    return out
+
+
+def nudge_scope(views, ident_of):
+    """The view ids whose SIZE must be unique, among windows tied in size
+    with another of their app: [vid]. PURE but for `ident_of`, a callable
+    giving a view's identity, asked only about windows in a tie (it can be
+    a plugin call).
+
+    SIZE IS THE TIE-BREAK FOR WINDOWS AN IDENTITY CANNOT TELL APART, and
+    only for them. Chrome's windows are named BY size, in both accounts
+    (claim_by_size, and the other account's join to its session file), so
+    every Chrome window counts. Any other app's window counts when it
+    shares its identity with another live window: `free_slot` then picks
+    which of the family's slots is whose by size. A window with an
+    identity of its own (a terminal keyed by its own command, a lone
+    Signal) gains nothing from a nudge and is never touched."""
+    groups = {}
+    for v in views:
+        if (v.get("parent", -1) or -1) != -1:
+            continue
+        g = v.get("geometry") or {}
+        if not g.get("width") or not g.get("height"):
+            continue
+        groups.setdefault((v.get("app-id") or "").lower(), []).append(
+            (v, (int(round(g["width"])), int(round(g["height"])))))
+    out = []
+    for app, ws in groups.items():
+        if not app or len(ws) < 2:
+            continue
+        tied = [v for i, (v, s) in enumerate(ws)
+                if size_clashes(s, [t for j, (_w, t) in enumerate(ws)
+                                    if j != i])]
+        if not tied:
+            continue
+        if is_chrome(app):
+            out.extend(v.get("id") for v, _s in ws)
+            continue
+        idents = [ident_of(v) for v, _s in ws]
+        out.extend(v.get("id") for (v, _s), i in zip(ws, idents)
+                   if idents.count(i) > 1)
     return out
 
 

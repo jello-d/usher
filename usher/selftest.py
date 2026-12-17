@@ -12437,6 +12437,29 @@ def _t_unique_sizes(ck):
     ck("unique-only-ever-shrinks",
        all(s[0] <= 1085 and s[1] <= 672 for _i, s in _p))
 
+    # ONLY WINDOWS SIZE MUST TELL APART (engine.nudge_scope): every Chrome
+    # window in a tie, and another app's only where it shares its identity.
+    scope = engine.nudge_scope
+    _id = {1: "a", 2: "b", 3: "a", 4: "a"}.get
+    ck("scope-every-chrome-window-in-a-tie",
+       sorted(scope([_v(1, 900, 700), _v(2, 900, 700), _v(3, 500, 400)],
+                    lambda v: 1 / 0)) == [1, 2, 3])
+    ck("scope-no-tie-no-scope",
+       scope([_v(1, 900, 700), _v(2, 800, 700)], lambda v: 1 / 0) == [])
+    ck("scope-a-terminal-with-its-own-identity-is-left-alone",
+       scope([_v(1, 900, 700, app="kitty"), _v(2, 900, 700, app="kitty")],
+             lambda v: _id(v["id"])) == [])
+    ck("scope-a-family-sharing-an-identity-is-in",
+       sorted(scope([_v(1, 900, 700, app="kitty"),
+                     _v(2, 900, 700, app="kitty"),
+                     _v(3, 900, 700, app="kitty")],
+                    lambda v: _id(v["id"]))) == [1, 3])
+    ck("scope-ignores-a-dialog",
+       scope([_v(1, 900, 700), _v(2, 900, 700, parent=1)],
+             lambda v: 1 / 0) == [])
+    ck("unique-a-fixed-window-claims-and-the-other-gives-way",
+       nudges(a, _stable(a), set(), {2}) == [(1, (2492, 1702))])
+
     # A SEED IS GIVEN A SIZE OF ITS OWN AS IT IS PLACED (engine.size_apart):
     # seeded at a panel's clamped size, a work Chrome window became the twin
     # of one already clamped there and stayed unnamed for 77s (dragonfly
@@ -12480,10 +12503,39 @@ def _t_unique_sizes(ck):
     _rl, _said = _wm.logline, []
     try:
         _wm.logline = _said.append
+        # WHILE PLACING, NAMED TWINS KEEP THEIR SIZES (the placer is about
+        # to give them theirs)...
         w._placing_now = lambda: True
+        w._unnamed = lambda v: False
         w._ensure_unique_sizes()
         w._ensure_unique_sizes()
-        ck("unique-daemon-waits-while-placing", _sent == [])
+        ck("unique-daemon-leaves-named-twins-while-placing", _sent == [])
+        # ...but AN UNNAMED ONE IS NUDGED AT ONCE, the named twin keeping
+        # its size: a tie is what keeps it unnamed (dragonfly 2026-12-17).
+        wp = Watcher(launch=False)
+        wp.place_sock = _S()
+        wp._placing_now = lambda: True
+        wp._unnamed = lambda v: v["id"] == 1
+        wp._ensure_unique_sizes()
+        ck("unique-daemon-waits-for-a-second-pass-while-placing",
+           _sent == [])
+        wp._ensure_unique_sizes()
+        ck("unique-daemon-nudges-an-unnamed-twin-while-placing",
+           [m["id"] for m in _sent] == [1])
+        _sent.clear()
+        # NOR A WINDOW ABOUT TO BE PLACED, in any mode
+        wq = Watcher(launch=False)
+        wq.place_sock = _S()
+        wq._placing_now = lambda: False
+        wq.pending = {2: {"due": 0}}
+        wq._ensure_unique_sizes()
+        wq._ensure_unique_sizes()
+        ck("unique-daemon-a-window-due-a-placement-keeps-its-size",
+           [m["id"] for m in _sent] == [1])
+        _sent.clear()
+        # SETTLED, a fresh daemon: sizes held while placing would count.
+        w = Watcher(launch=False)
+        w.place_sock = _S()
         w._placing_now = lambda: False
         w._ensure_unique_sizes()
         ck("unique-daemon-waits-for-a-second-pass", _sent == [])
@@ -12499,6 +12551,31 @@ def _t_unique_sizes(ck):
         w._ensure_unique_sizes()
         ck("unique-daemon-asks-each-window-once",
            [m["id"] for m in _sent] == [2, 1])
+        # OUT OF SCOPE, UNTOUCHED: tied terminals each with an identity of
+        # its own are not nudged; sharing one, they are.
+        _ri = _wm.identity
+        try:
+            _views[:] = [_v(1, 1085, 672, app="kitty", **{"output-id": 3}),
+                         _v(2, 1085, 672, app="kitty", **{"output-id": 3})]
+            _sent.clear()
+            _wm.identity = lambda v: "cwd%d" % v["id"]
+            wk = Watcher(launch=False)
+            wk.place_sock = _S()
+            wk._placing_now = lambda: False
+            wk._ensure_unique_sizes()
+            wk._ensure_unique_sizes()
+            ck("unique-daemon-leaves-terminals-with-their-own-identity",
+               _sent == [])
+            _wm.identity = lambda v: "same"
+            wk = Watcher(launch=False)
+            wk.place_sock = _S()
+            wk._placing_now = lambda: False
+            wk._ensure_unique_sizes()
+            wk._ensure_unique_sizes()
+            ck("unique-daemon-nudges-terminals-sharing-an-identity",
+               [m["id"] for m in _sent] == [2])
+        finally:
+            _wm.identity = _ri
         # ANOTHER ACCOUNT'S WINDOW, NUDGED, IS A NEW QUESTION for that
         # account: its resize time is kept and its `-` count dropped.
         _tl = "a" * 32
