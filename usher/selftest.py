@@ -2471,6 +2471,26 @@ def _t_resolution(ck):
                               frozenset())},
                    answered={"titan": {"eeee5555ffff66": ""}},
                    dashed={("titan", "eeee5555ffff66"): 3})[0] == [])
+            # A WINDOW USHER RESIZED IS ASKED ABOUT `settle` AFTER, past the
+            # backoff, and not before Chrome can have saved the size.
+            _seen5 = {"titan": (frozenset({"google-chrome"}), 900.0,
+                                frozenset())}
+            _ans = {"titan": {"eeee5555ffff66": ""}}
+            ck("refresh-a-resized-window-is-asked-past-the-backoff",
+               engine.source_refresh_plan(
+                   _cr, {"titan": 990.0}, 1000.0, _seen5, answered=_ans,
+                   dashed={("titan", "eeee5555ffff66"): 3},
+                   resized={"titan": 994.0})[0] == ["titan"])
+            ck("refresh-a-resized-window-waits-for-the-size-to-be-saved",
+               engine.source_refresh_plan(
+                   _cr, {"titan": 990.0}, 1000.0, _seen5, answered=_ans,
+                   dashed={("titan", "eeee5555ffff66"): 1},
+                   resized={"titan": 998.0})[0] == [])
+            ck("refresh-a-resize-already-asked-about-is-no-news",
+               engine.source_refresh_plan(
+                   _cr, {"titan": 990.0}, 1000.0, _seen5, answered=_ans,
+                   dashed={("titan", "eeee5555ffff66"): 3},
+                   resized={"titan": 980.0})[0] == [])
             ck("refresh-a-chrome-window-answered-dash-is-not-asked-for-ever",
                "titan" not in engine.source_refresh_plan(
                    _cr, {}, 1000.0,
@@ -12417,6 +12437,30 @@ def _t_unique_sizes(ck):
     ck("unique-only-ever-shrinks",
        all(s[0] <= 1085 and s[1] <= 672 for _i, s in _p))
 
+    # A SEED IS GIVEN A SIZE OF ITS OWN AS IT IS PLACED (engine.size_apart):
+    # seeded at a panel's clamped size, a work Chrome window became the twin
+    # of one already clamped there and stayed unnamed for 77s (dragonfly
+    # 2026-12-17).
+    apart = engine.size_apart
+    _on = [_v(1, 2160, 1702), _v(2, 1500, 900), _v(3, 2160, 1702, parent=1),
+           _v(4, 2160, 1702, app="kitty")]
+    ck("apart-a-clashing-seed-takes-the-first-clear-step",
+       apart((2160, 1702), 9, "google-chrome", _on) == (2154, 1702))
+    ck("apart-a-seed-with-a-size-of-its-own-keeps-it",
+       apart((2000, 1702), 9, "google-chrome", _on) == (2000, 1702))
+    ck("apart-the-window-itself-is-no-rival",
+       apart((2160, 1702), 1, "google-chrome", _on) == (2160, 1702))
+    ck("apart-ignores-other-apps-and-dialogs",
+       apart((1500, 900), 9, "kitty", _on) == (1500, 900)
+       and apart((2160, 1702), 9, "google-chrome",
+                 [_on[2], _on[3]]) == (2160, 1702))
+    ck("apart-steps-past-a-taken-step",
+       apart((2160, 1702), 9, "google-chrome",
+             [_on[0], _v(5, 2154, 1702)]) == (2160, 1696))
+    ck("apart-same-test-as-the-nudge",
+       engine.clear_size((2498, 1702), [(2498, 1702)]) == (2492, 1702)
+       and engine.clear_size((2498, 1702), [(2502, 1702)]) == (2498, 1702))
+
     # THE DAEMON: settled, it resizes the newer twin keeping its position;
     # placing, it touches nothing.
     w = Watcher(launch=False)
@@ -12455,6 +12499,58 @@ def _t_unique_sizes(ck):
         w._ensure_unique_sizes()
         ck("unique-daemon-asks-each-window-once",
            [m["id"] for m in _sent] == [2, 1])
+        # ANOTHER ACCOUNT'S WINDOW, NUDGED, IS A NEW QUESTION for that
+        # account: its resize time is kept and its `-` count dropped.
+        _tl = "a" * 32
+        _views[:] = [_v(1, 2498, 1702, source="titan", pid=1,
+                        **{"output-id": 3}),
+                     _v(2, 2498, 1702, source="titan", pid=1,
+                        **{"output-id": 3, "security-context":
+                           {"toplevel-identifier": _tl}})]
+        w2 = Watcher(launch=False)
+        w2.place_sock = _S()
+        w2._placing_now = lambda: False
+        w2.src_dashed = {("titan", _tl): 3}
+        _t0 = time.time()
+        w2._ensure_unique_sizes()
+        w2._ensure_unique_sizes()
+        ck("unique-a-nudged-source-window-is-asked-about-again",
+           w2.src_resized.get("titan", 0) >= _t0
+           and ("titan", _tl) not in w2.src_dashed)
+        # A SEEDED PLACEMENT GOES OUT AT A SIZE OF ITS OWN, through the
+        # placer's last phase, and another account's window is asked about.
+        _o = {"id": 3, "name": "eDP-1",
+              "geometry": {"x": 0, "y": 0, "width": 2880, "height": 1800},
+              "workarea": {"x": 0, "y": 48, "width": 2880, "height": 1702},
+              "workspace": {"x": 0, "y": 0, "grid_width": 2,
+                            "grid_height": 2}}
+        _seed = _v(2, 1000, 800, source="titan", pid=1,
+                   **{"output-id": 3, "security-context":
+                      {"toplevel-identifier": _tl}})
+        _views[:] = [_v(1, 2160, 1702, **{"output-id": 3}), _seed]
+        _S.list_outputs = lambda self: [_o]
+        _e = {"output": "eDP-1", "workspace": [0, 0], "pos": [0, 48],
+              "size": [2160, 1702]}
+        _seated = []
+
+        def _run_seat(e, seeded):
+            w4 = Watcher(launch=False)
+            w4.place_sock = _S()
+            w4._placing_now = lambda: False
+            w4._seat_view = lambda v, e, o: _seated.append(e) or False
+            w4._seat_and_record(_seed, 2, "google-chrome", "t", e, None,
+                                seeded, False, False, "x", "titan")
+            return w4
+        _w4 = _run_seat(_e, True)
+        ck("seed-apart-a-seed-is-seated-at-a-size-of-its-own",
+           _seated and list(_seated[-1]["size"]) == [2154, 1702]
+           and "titan" in _w4.src_resized)
+        _run_seat(dict(_e, size=[1800, 1200]), True)
+        ck("seed-apart-a-seed-of-a-size-of-its-own-keeps-it",
+           list(_seated[-1]["size"]) == [1800, 1200])
+        _run_seat(_e, False)
+        ck("seed-apart-a-learned-slot-keeps-its-size",
+           list(_seated[-1]["size"]) == [2160, 1702])
     except Exception as _e:                                # noqa: BLE001
         ck("unique-daemon-raised: %s" % _e, False)
     finally:

@@ -4145,26 +4145,60 @@ def size_nudges(views, prev, tried):
     for app, ws in groups.items():
         if not app or len(ws) < 2:
             continue
-
-        def clash(s, taken):
-            return any(abs(s[0] - t[0]) <= SIZE_MATCH
-                       and abs(s[1] - t[1]) <= SIZE_MATCH for t in taken)
-
         taken = [s for _v, s, m in ws if not m]
         for vid, size, _m in sorted((w for w in ws if w[2]),
                                     key=lambda w: w[0]):
-            if not clash(size, taken):
-                taken.append(size)
-                continue
-            for dw, dh in NUDGE_STEPS:
-                cand = (size[0] + dw, size[1] + dh)
-                if not clash(cand, taken):
-                    out.append((vid, cand))
-                    taken.append(cand)
-                    break
-            else:
-                taken.append(size)
+            cand = clear_size(size, taken)
+            if cand and cand != size:
+                out.append((vid, cand))
+            taken.append(cand or size)
     return out
+
+
+def size_clashes(size, taken):
+    """Is `size` within SIZE_MATCH of any size in `taken`? PURE. The one
+    test of "these two windows cannot be told apart by size"."""
+    return any(abs(size[0] - t[0]) <= SIZE_MATCH
+               and abs(size[1] - t[1]) <= SIZE_MATCH for t in taken)
+
+
+def clear_size(size, taken):
+    """`size` itself when it clashes with nothing in `taken`, else the
+    first NUDGE_STEPS shrink of it that does, else None. PURE."""
+    size = (int(size[0]), int(size[1]))
+    if not size_clashes(size, taken):
+        return size
+    for dw, dh in NUDGE_STEPS:
+        cand = (size[0] + dw, size[1] + dh)
+        if not size_clashes(cand, taken):
+            return cand
+    return None
+
+
+def size_apart(size, vid, app, views):
+    """The size to give window `vid` of `app` so that no OTHER live window of
+    that app shares it: `size` itself when none does, else the first nudge
+    step clear of them all (None when no step is). PURE.
+
+    FOR A PLACEMENT FROM A GUESS (a seed). A window placed from the surface
+    rule is usually one nobody could name yet, and size is how it gets named:
+    another account joins its windows to its session file by exact size, and
+    `claim_by_size` does the same for ours. Seeding it at a panel's clamped
+    size made it the twin of a window already clamped there (dragonfly
+    2026-12-17: a work Chrome window seeded to `calendar` at 2160x1702, the
+    size of one already on that panel, stayed unnamed until the settled
+    nudge 39s later and the next ask 38s after that). Giving it a size of
+    its own as it is placed costs the same six pixels, minutes sooner."""
+    others = []
+    for w in views:
+        if w.get("id") == vid or (w.get("parent", -1) or -1) != -1:
+            continue
+        if (w.get("app-id") or "").lower() != (app or "").lower():
+            continue
+        g = w.get("geometry") or {}
+        if g.get("width") and g.get("height"):
+            others.append((int(round(g["width"])), int(round(g["height"]))))
+    return clear_size(size, others)
 
 
 SIBLING_SPAN = 600  # s: how far behind its family's newest slot a sibling
@@ -7712,7 +7746,7 @@ def rekey_other_stores(rekey, profile):
 
 def source_refresh_plan(live, last, now, seen=None,
                         every=SOURCE_REFRESH_EVERY, settle=SOURCE_SETTLE,
-                        answered=None, dashed=None):
+                        answered=None, dashed=None, resized=None):
     """Which sources to ask to identify their windows, and the updated
     stability state. PURE, returning (sources, seen).
 
@@ -7739,6 +7773,16 @@ def source_refresh_plan(live, last, now, seen=None,
     after one successful ask every window is identified, so demand goes
     false and nothing asks again. There is no second chance to correct a
     partial roster with.
+
+    A WINDOW USHER RESIZED IS A NEW QUESTION. `resized` is {source: when
+    usher last changed the size of one of its windows}. The account names a
+    Chrome window by the size in its session file, so a nudge is what makes
+    an unnameable window nameable, and the answer changes once Chrome has
+    saved the new size: asked `settle` after the resize, whatever the
+    backoff says, and not before (an ask before Chrome has written it
+    would spend a try on the old answer). Measured on dragonfly
+    2026-12-17: a nudge at 14:09:39 waited for the backoff's ask at
+    14:10:17 to be named.
     """
     seen = dict(seen or {})
     want, have, waiting, dash_wait = set(), {}, {}, {}
@@ -7786,6 +7830,10 @@ def source_refresh_plan(live, last, now, seen=None,
             continue
         if now - since < settle:
             continue
+        _rs = (resized or {}).get(src, 0)
+        fresh = _rs > last.get(src, 0)
+        if fresh and now - _rs < settle:
+            continue
         # THE RATE LIMIT IS FOR A WINDOW THAT CAN NEVER BE IDENTIFIED, and it
         # must not hold off one that has only just appeared. The ask was
         # last made before this window mapped (a browser maps late), so the
@@ -7793,7 +7841,7 @@ def source_refresh_plan(live, last, now, seen=None,
         # interval left it pending for a further minute. A pending window the
         # last ask did not include is a NEW question, not a repeat.
         if (now - last.get(src, 0) < dash_wait.get(src, every)
-                and not (ids - asked)):
+                and not (ids - asked) and not fresh):
             continue
         out.append(src)
         seen[src] = (apps, since, ids)

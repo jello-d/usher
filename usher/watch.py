@@ -771,6 +771,9 @@ class Watcher:
         self.src_seen = {}
         # (source, identifier) -> how many times that account answered `-`
         self.src_dashed = {}
+        # source -> when usher last resized one of its windows (a nudge or a
+        # seed given a size of its own): the plan asks again `settle` after
+        self.src_resized = {}
         # the rows the last source plan was made from (_sources_due)
         self.src_rows = []
         # consecutive failed chrome re-keys, so the session signature is
@@ -1481,6 +1484,8 @@ class Watcher:
         movable = seeded or not pinned
         if movable and laying and not e.get("sticky"):
             e = self._beside(e, o, app, title, vid)
+        if seeded and not e.get("sticky"):
+            e = self._seed_apart(v, e, o, app, title)
         moved = self._seat_view(v, e, o)
         if vid in self.placed:
             with self.lock:
@@ -1699,6 +1704,22 @@ class Watcher:
                 with self.lock:
                     t["rect"], t["e"] = nr, e2
         return dict(e, pos=[r[0], r[1]], size=[r[2], r[3]])
+
+    def _seed_apart(self, v, e, o, app, title):
+        """A seeded entry at a size no other window of `app` has
+        (engine.size_apart), so the guess does not make this window the twin
+        of one already on that panel. The size is the one `_seat_view` will
+        give it, fitted to the work area first."""
+        f = engine.fit_entry(e, o, over=self._overhang(e.get("source")))
+        size = (int(round(float(f["size"][0]))),
+                int(round(float(f["size"][1]))))
+        new = engine.size_apart(size, v.get("id"), app, self._live_views())
+        if not new or new == size:
+            return e
+        logline(f"seeded at a size of its own, {size[0]}x{size[1]} -> "
+                f"{new[0]}x{new[1]}: {app[:18]} | {title[:30]}")
+        self._resized_for_source(v)
+        return dict(f, size=[new[0], new[1]])
 
     def _resolved_output(self, e):
         """The name of the output slot `e` resolves to now (entry_output,
@@ -2196,6 +2217,20 @@ class Watcher:
             logline(f"nudged to a size of its own, "
                     f"{int(g['width'])}x{int(g['height'])} -> {w}x{h}: "
                     f"{app_of(v)[:18]} | {engine.log_title(v)[:30]}")
+            self._resized_for_source(v)
+
+    def _resized_for_source(self, v):
+        """Usher changed the size of `v`: if it is another account's window,
+        that account's answer about it may change, so it is asked again
+        once Chrome has saved the size (engine.source_refresh_plan), and its
+        earlier `-` answers stop counting against it."""
+        src = engine.source_of(v)
+        if not src:
+            return
+        self.src_resized[src] = time.time()
+        tl = engine.toplevel_identifier_of(v)
+        if tl:
+            self.src_dashed.pop((src, tl), None)
 
     def _ensure_visible(self):
         """NO WINDOW IS LEFT WHERE IT CANNOT BE SEEN, whatever put it there.
@@ -3590,7 +3625,8 @@ class Watcher:
             plan, _ = engine.source_refresh_plan(
                 rows, self.src_asked, time.time() if now is None else now,
                 self.src_seen, answered=engine._SOURCE_WINDOWS,
-                dashed=self.src_dashed)
+                dashed=self.src_dashed,
+                resized=self.src_resized)
         except Exception:                                  # noqa: BLE001
             return False
         if not plan:
@@ -3626,7 +3662,8 @@ class Watcher:
             plan, self.src_seen = engine.source_refresh_plan(
                 snap["windows"], self.src_asked, time.time(),
                 self.src_seen, answered=engine._SOURCE_WINDOWS,
-                dashed=self.src_dashed)
+                dashed=self.src_dashed,
+                resized=self.src_resized)
         except Exception as e:                             # noqa: BLE001
             logline(f"could not plan a source refresh: {e}")
             return False
