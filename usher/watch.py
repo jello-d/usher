@@ -3733,6 +3733,20 @@ class Watcher:
             if n_other:
                 logline(f"{src}: re-keyed {n_other} slot(s) in other desks' "
                         f"stores too")
+            # AND THE APP WINDOWS ITS BROWSER TOOK DOWN (engine.roster_carry):
+            # a restarted Chrome reopens only its browser windows, so the
+            # account is asked to start what its roster owes. Once per
+            # carry: the resume marks them offered and the account stops
+            # reporting them.
+            _owed = engine.take_source_owed(src)
+            if _owed:
+                logline(f"{src}: its restarted browser left {_owed} app "
+                        f"window(s) closed; asking it to reopen them")
+                try:
+                    engine.source_trigger([src], "resume",
+                                          views=snap["windows"])
+                except Exception as e:                     # noqa: BLE001
+                    logline(f"could not ask {src} to resume: {e}")
         # PUBLISHED FOR EVERY ONE-SHOT VERB, because the map is per process:
         # without this `restore`, `restore --dry-run`, `predict` and `verify`
         # all read another account's windows as the source ALONE, and

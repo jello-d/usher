@@ -12370,6 +12370,135 @@ def _t_pins(ck):
         _wm.logline = _rl
 
 
+def _t_roster_carry(ck):
+    """A CHROME APP WINDOW ITS BROWSER TOOK DOWN IS OWED, NOT FORGOTTEN
+    (engine.roster_carry). An app window lives in the browser process, so a
+    Chrome restart closes it and the restarted Chrome reopens only browser
+    windows; the next capture then dropped Gmail and Calendar from the work
+    account's roster (dragonfly 2026-12-21 13:54)."""
+    from . import chrome as _chrome
+    _G = "chrome-fmgjjmmmlfnkbppncabfkddbjimcfncm-Default"
+    _C = "chrome-kjbdgfilnfhdoflbpgamdcdgpehopbep-Default"
+    ck("carry-an-app-window-id-is-recognised",
+       _chrome.is_app_window_id(_G)
+       and _chrome.is_app_window_id(_G.upper().replace("CHROME-", "chrome-"))
+       and not _chrome.is_app_window_id("google-chrome")
+       and not _chrome.is_app_window_id("chrome-short-Default")
+       and not _chrome.is_app_window_id("x" + _G))
+
+    _dead = [111, "5"]
+    _live = [222, "9"]
+    _alive = lambda h: h == _live                         # noqa: E731
+    carry = engine.roster_carry
+    _blob = {"apps": [_G, _C, "google-chrome", "slack"],
+             "hosts": {_G: [_dead], _C: [_live], "slack": [_dead],
+                       "google-chrome": [_dead]}}
+    ck("carry-an-app-window-whose-browser-exited-is-owed",
+       carry(_blob, ["google-chrome"], _alive) == [_G])
+    ck("carry-an-app-window-closed-with-its-browser-running-is-dropped",
+       _C not in carry(_blob, ["google-chrome"], _alive))
+    ck("carry-only-chrome-app-windows",
+       "slack" not in carry(_blob, ["google-chrome"], _alive))
+    ck("carry-a-live-app-is-not-owed",
+       carry(_blob, ["google-chrome", _G], _alive) == [])
+    ck("carry-no-recorded-host-means-no-carry",
+       carry({"apps": [_G]}, ["kitty"], _alive) == []
+       and carry(None, ["kitty"], _alive) == [])
+    ck("carry-an-owed-app-stays-owed-until-offered",
+       carry({"apps": [_G], "owed": [_G]}, ["kitty"], _alive) == [_G])
+    ck("carry-an-offered-app-still-closed-is-let-go",
+       carry({"apps": [_G], "owed": [_G], "offered": [_G]}, ["kitty"],
+             _alive) == [])
+
+    ck("carry-hosts-are-pid-and-starttime",
+       engine.roster_hosts(
+           [{"app_id": _G, "identifier": "a"},
+            {"app_id": _G, "identifier": "b"},
+            {"app_id": "kitty", "identifier": "c"},
+            {"app_id": "slack", "identifier": "d"}],
+           {"a": 7, "b": 7, "c": 8, "d": True},
+           stamp=lambda p: (p, "s%d" % p))
+       == {_G: [[7, "s7"]], "kitty": [[8, "s8"]]})
+    _me = engine._pid_stamp(os.getpid())
+    ck("carry-a-host-is-alive-only-with-its-own-starttime",
+       engine._host_alive([os.getpid(), _me[1]])
+       and not engine._host_alive([os.getpid(), "0"])
+       and not engine._host_alive(["x"]))
+
+    # THE VERBS: capture keeps it and reports `owed`; resume marks it
+    # offered; the capture after that lets it go.
+    real_list, real_state = toplevels.list_toplevels, engine.STATE
+    real_launch, real_rs = engine.roster_launch, engine._read_stdin
+    try:
+        with tempfile.TemporaryDirectory() as d:
+            engine.STATE = d
+            engine._read_stdin = lambda *_a: ""
+            engine.save_roster([_G, "google-chrome", "kitty"],
+                               hosts={_G: [[os.getpid(), "0"]]})
+            toplevels.list_toplevels = lambda *a, **k: (
+                [{"app_id": "google-chrome", "title": "t",
+                  "identifier": "1"}], "")
+            out = _capture_out(engine.do_source_capture)
+            ck("carry-capture-keeps-the-owed-app-in-the-roster",
+               engine.load_roster()[0] == [_G, "google-chrome"]
+               and engine.read_roster()[0].get("owed") == [_G])
+            ck("carry-capture-reports-owed-with-the-browser-up",
+               "\nowed 1\n" in "\n" + out and _G in out)
+            ck("carry-the-owner-reads-the-count",
+               engine.parse_source_owed(out) == 1
+               and engine.parse_source_owed("owed x\nowed\n") == 0)
+            toplevels.list_toplevels = lambda *a, **k: (
+                [{"app_id": "kitty", "title": "t", "identifier": "1"}], "")
+            out2 = _capture_out(engine.do_source_capture)
+            ck("carry-no-owed-report-without-the-browser",
+               engine.load_roster()[0] == [_G, "kitty"]
+               and engine.parse_source_owed(out2) == 0)
+            toplevels.list_toplevels = lambda *a, **k: (
+                [{"app_id": "google-chrome", "title": "t",
+                  "identifier": "1"}], "")
+            _asked = []
+            engine.roster_launch = lambda apps, live, **_k: (
+                _asked.append(engine.roster_plan(apps, live)) or 1)
+            _capture_out(engine.do_source_resume)
+            ck("carry-resume-asks-for-the-owed-app-and-marks-it-offered",
+               len(_asked) == 1 and _G in _asked[0]
+               and engine.read_roster()[0].get("offered") == [_G])
+            out3 = _capture_out(engine.do_source_capture)
+            ck("carry-an-offered-app-still-closed-leaves-the-roster",
+               engine.load_roster()[0] == ["google-chrome"]
+               and engine.parse_source_owed(out3) == 0)
+    finally:
+        toplevels.list_toplevels, engine.STATE = real_list, real_state
+        engine.roster_launch, engine._read_stdin = real_launch, real_rs
+
+    # THE OWNER: a capture's `owed` is kept for the worker; a resume's is
+    # not read; and the worker asks for the resume.
+    real_hook = engine.SOURCE_TRIGGER_HOOK
+    try:
+        engine._SOURCE_OWED.clear()
+        _calls = []
+
+        def _run(argv, **_k):
+            _calls.append(argv[1:])
+            return subprocess.CompletedProcess(argv, 0, "owed 2\n", "")
+        _capture_out(engine.source_trigger, ["titan"], "capture",
+                     run=_run, hook=sys.executable)
+        _capture_out(engine.source_trigger, ["other"], "resume",
+                     run=_run, hook=sys.executable)
+        ck("carry-the-trigger-keeps-a-captures-owed-count",
+           engine.take_source_owed("titan") == 2
+           and engine.take_source_owed("titan") == 0
+           and engine.take_source_owed("other") == 0)
+    finally:
+        engine.SOURCE_TRIGGER_HOOK = real_hook
+        engine._SOURCE_OWED.clear()
+    from .watch import Watcher
+    _ps = inspect.getsource(Watcher._poll_sources)
+    _i = _ps.find("take_source_owed(src)")
+    ck("carry-the-worker-resumes-an-account-that-is-owed",
+       _i >= 0 and '"resume"' in _ps[_i:_i + 600])
+
+
 def _t_unique_sizes(ck):
     """EVERY WINDOW OF AN APP HAS A SIZE OF ITS OWN (engine.size_nudges).
 
@@ -19336,7 +19465,8 @@ def selftest():
         for area in (_t_registry, _t_resolution, _t_lock,
                      _t_toplevels, _t_roster,
                      _t_lifecycle, _t_desktop, _t_loupe, _t_slots,
-                     _t_sticky, _t_visible, _t_unique_sizes, _t_pins, _t_verify,
+                     _t_sticky, _t_visible, _t_unique_sizes, _t_roster_carry,
+                     _t_pins, _t_verify,
                      _t_size_slots,
                      _t_terminals, _t_cli_split,
                      _t_launch_source, _t_network_hold,

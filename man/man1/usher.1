@@ -650,6 +650,14 @@ never is) has no identity here and is not remembered at all. Starts the
 browser per profile, with
 .BR --restore-last-session ,
 when the last session had Chrome windows and none is running.
+.IP
+APP WINDOWS (Chrome apps such as Gmail, app-id
+.IR chrome-<id>-<profile> )
+are started by their own desktop entries, after the browser. Chrome does not
+restore them itself and they close whenever the browser exits. For another
+account, one that closed because its browser exited stays in that account's
+roster as owed, and once the browser is back usher asks the account to reopen
+it, once: one closed again, or one that fails to start, is let go.
 .TP
 .B mux
 keys a terminal by the COMMAND it runs

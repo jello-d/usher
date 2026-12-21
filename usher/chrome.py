@@ -78,6 +78,18 @@ def is_chrome(app):
     return (app or "").lower() in CHROME_APPS
 
 
+# A CHROME APP WINDOW'S APP-ID, as Chrome sets it on Wayland:
+# `chrome-<extension id>-<profile dir>`, the id 32 letters a to p.
+_APP_WINDOW_ID = re.compile(r"chrome-[a-p]{32}-\S+", re.IGNORECASE)
+
+
+def is_app_window_id(app):
+    """Is `app` a Chrome APP window's app-id (a PWA such as Gmail), rather
+    than the browser's? PURE. An app window lives in the BROWSER PROCESS, so
+    it closes when Chrome exits and a restarted Chrome does not reopen it."""
+    return bool(_APP_WINDOW_ID.fullmatch(app or ""))
+
+
 # Seconds between starting one Chrome profile and the next. Long enough for the
 # first invocation to become the browser process and open its singleton socket,
 # which is what the second one needs to talk to.

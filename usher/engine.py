@@ -46,7 +46,7 @@ from datetime import date
 # ChromePlugin, chrome_profiles_for, and the selftest fixtures.
 from .chrome import (CHROME_FLAGS, CHROME_STAGGER, browser_pids,
                      strip_counts, after_browser, app_window_argv,
-                     is_app_window_argv,
+                     is_app_window_argv, is_app_window_id,
                      claim_by_size,
                      browser_started, chrome_bind_windows, chrome_profile_map,
                      chrome_slot, chrome_window_group_ids, chrome_window_tabs,
@@ -3528,9 +3528,19 @@ def _mux_slot(latch_target):
 
 
 class ChromePlugin(WindowPlugin):
-    """Chrome / Chromium: identity is the active-tab URL read from the SNSS
-    session file, keyed by its stable window id. Transient states (a blank
-    profile picker) are handled by the usher/exclude config, not here."""
+    """Chrome / Chromium: a window's identity is its SessionID, read from
+    the SNSS session file and joined to the live window by size (see the
+    `chrome` module). Transient states (a blank profile picker) are handled
+    by the usher/exclude config, not here.
+
+    APP WINDOWS (PWAs: Gmail, Calendar) ARE NOT THE BROWSER'S TO RESTORE.
+    Their app-id is `chrome-<id>-<profile>` (`is_app_window_id`), not this
+    plugin's, and each is started by its own desktop entry. They live in the
+    browser process, so when Chrome exits they close with it, and a
+    restarted Chrome reopens only its browser windows. At a login the
+    relaunch starts them; mid-session, for another account, its roster
+    keeps them owed across the restart and the owner asks it to reopen them
+    (`roster_carry`)."""
     name = "chrome"
 
     def owns(self, v):
@@ -7917,6 +7927,28 @@ def source_refresh_plan(live, last, now, seen=None,
 _SOURCE_REKEY = {}
 
 
+# source -> how many app windows its last capture said are owed (see
+# roster_carry), drained by the worker, which then asks for a resume.
+_SOURCE_OWED = {}
+
+
+def parse_source_owed(text):
+    """n from a source's `owed <n>` line, else 0. PURE. A count and
+    nothing else crosses: which apps is the account's to know."""
+    n = 0
+    for ln in (text or "").splitlines():
+        parts = ln.split()
+        if (len(parts) == 2 and parts[0] == ROSTER_OWED_WORD
+                and parts[1].isdigit()):
+            n = int(parts[1])
+    return n
+
+
+def take_source_owed(src):
+    """The owed count `src` last reported, removing it."""
+    return _SOURCE_OWED.pop(src, 0)
+
+
 def take_source_rekey(src):
     """The binding `src` last reported, removing it. Draining rather than
     reading, because applying it is a one-shot edit to the store and a
@@ -8350,6 +8382,9 @@ def source_trigger(sources, action, run=None, hook=None, windows=None,
             # replaced, so a binding reported while the previous one is still
             # undrained is not lost.
             _SOURCE_REKEY.setdefault(src, {}).update(_rk)
+        _ow = parse_source_owed(r.stdout) if action == "capture" else 0
+        if _ow:
+            _SOURCE_OWED[src] = _ow
         for _stream, _txt, _cap in (("", r.stdout, SOURCE_RELAY_LINES),
                                     ("stderr: ", r.stderr, 4)):
             _lines = (_txt or "").strip().splitlines()
@@ -8422,7 +8457,8 @@ def roster_path():
     return os.path.join(STATE, "roster.json")
 
 
-def save_roster(apps, when=None, path=None, windows=None):
+def save_roster(apps, when=None, path=None, windows=None, hosts=None,
+                owed=None, offered=None):
     """Record which apps this account has open. Returns what was written.
 
     `windows` is one row per window THIS ACCOUNT CAN DESCRIBE:
@@ -8441,6 +8477,11 @@ def save_roster(apps, when=None, path=None, windows=None):
     NO TITLE AND NO GEOMETRY. A title is this account's content and is
     redacted everywhere else, so it must not reappear here; geometry is the
     OWNER's job and sending it back would be a second copy of the slot.
+
+    `hosts` is {app-id: [[pid, starttime], ...]}, the processes that drew
+    each app's windows, `owed` the app-ids kept although no window shows
+    them, and `offered` those a resume has asked for (see `roster_carry`).
+    All additive, like `windows`.
     """
     kept = sorted({a for a in apps if a})
     rows = [{"app_id": w.get("app_id") or "",
@@ -8455,6 +8496,12 @@ def save_roster(apps, when=None, path=None, windows=None):
             "apps": kept}
     if rows:
         blob["windows"] = rows
+    if hosts:
+        blob["hosts"] = hosts
+    if owed:
+        blob["owed"] = sorted(set(owed))
+    if offered:
+        blob["offered"] = sorted(set(offered))
     write_json(p, json.dumps(blob, indent=2))
     return kept
 
@@ -8569,6 +8616,94 @@ def roster_plan(saved, live):
     """The apps to start: remembered, and not up now. PURE, so the decision
     is checkable with no compositor and no other account."""
     return sorted({a for a in saved if a} - {a for a in live if a})
+
+
+ROSTER_OWED_WORD = "owed"
+# `owed <n>`: what a capture prints when its browser is running and n Chrome
+# app windows it took down are still closed, so the owner asks for a resume.
+
+
+def roster_hosts(rows, pids, stamp=None):
+    """{app-id: [[pid, starttime], ...]}: the processes drawing each app's
+    windows now. PURE given /proc (`stamp` is `_pid_stamp`). The starttime
+    is what makes "that process has exited" safe to ask later: a pid can be
+    reused, a (pid, starttime) cannot."""
+    stamp = _pid_stamp if stamp is None else stamp
+    out = {}
+    for r in rows:
+        a, p = r.get("app_id"), (pids or {}).get(r.get("identifier"))
+        if not a or isinstance(p, bool) or not isinstance(p, int) or p <= 0:
+            continue
+        st = stamp(p)
+        if st:
+            out.setdefault(a, set()).add((st[0], str(st[1])))
+    return {a: sorted([list(x) for x in v]) for a, v in sorted(out.items())}
+
+
+def _host_alive(st):
+    """Is the process recorded as `[pid, starttime]` still running, and
+    still ours? A reused pid has another starttime."""
+    try:
+        pid, start = int(st[0]), str(st[1])
+    except (TypeError, ValueError, IndexError):
+        return False
+    return _pid_stamp(pid) == (pid, start) and own_pid(pid)
+
+
+def roster_carry(blob, live, alive=None):
+    """The Chrome app windows to keep in the roster though no window shows
+    them: [app-id]. PURE but for `alive` (`_host_alive`).
+
+    WHY. A Chrome app window (Gmail, Calendar) lives in the BROWSER process,
+    so when Chrome exits it closes too, and a restarted Chrome reopens only
+    its browser windows: `--restore-last-session` does not bring app windows
+    back, and neither does Chrome's own restore. The roster is what starts
+    them at a login, so a capture that replaced it after a mid-session
+    restart forgot them for good (dragonfly 2026-12-21: Gmail and Calendar
+    left the work account's roster at 13:54, with Chrome back up).
+
+    THE TEST IS THE HOST PROCESS. An app window gone while the process that
+    drew it is still running is one you closed, and it is dropped as always.
+    One gone together with its process went away under you, and is OWED.
+
+    ONCE, THEN IT IS DROPPED. A resume marks what it was owed as `offered`
+    (`roster_mark_offered`), and an offered app still closed at the next
+    capture is let go, so a launch that keeps failing, or a window you close
+    again, cannot come back for ever. `blob` is the last roster, `live` the
+    app-ids with a window now."""
+    if not isinstance(blob, dict):
+        return []
+    alive = _host_alive if alive is None else alive
+    live = {a for a in live if a}
+    hosts = blob.get("hosts") if isinstance(blob.get("hosts"), dict) else {}
+    owed = set(blob.get("owed") or [])
+    offered = set(blob.get("offered") or [])
+    out = []
+    for a in blob.get("apps") or []:
+        if not isinstance(a, str) or a in live or not is_app_window_id(a):
+            continue
+        if a in owed:
+            if a not in offered:
+                out.append(a)
+            continue
+        hs = [h for h in (hosts.get(a) or []) if isinstance(h, list)]
+        if hs and not any(alive(h) for h in hs):
+            out.append(a)
+    return sorted(set(out))
+
+
+def roster_mark_offered(path=None):
+    """Record that every app the roster owes has now been asked for, so the
+    next capture lets go of any that did not come back. Returns them."""
+    blob, why = read_roster(path)
+    if why or not blob.get("owed"):
+        return []
+    owed = sorted({a for a in blob["owed"] if isinstance(a, str) and a})
+    apps, _w = load_roster(path)
+    save_roster(apps, when=blob.get("when"), path=path,
+                windows=roster_windows(path), hosts=blob.get("hosts"),
+                owed=owed, offered=owed)
+    return owed
 
 
 def roster_saved(apps, live, windows=None):
@@ -8949,9 +9084,23 @@ def do_source_capture():
     # it is THIS account that will run it and the owner must never see or
     # supply a command.
     _wrows = source_roster_rows(rows, _mine)
-    save_roster(apps, windows=_wrows)
+    # AND WHAT ITS BROWSER TOOK DOWN WITH IT (roster_carry): a Chrome app
+    # window that closed because Chrome exited stays, owed, rather than
+    # being forgotten by the first capture after a restart.
+    _prev, _pwhy = read_roster()
+    _owed = roster_carry(None if _pwhy else _prev, apps)
+    save_roster(sorted(set(apps) | set(_owed)), windows=_wrows,
+                hosts=roster_hosts(rows, _mine), owed=_owed)
     print(f"usher: recorded {len(apps)} app(s) for this account"
           + (": " + " ".join(apps) if apps else ""))
+    if _owed:
+        print(f"usher: and kept {len(_owed)} app window(s) its browser "
+              f"closed when it exited: {' '.join(_owed)}")
+        # THE OWNER ASKS FOR A RESUME ONLY WITH THE BROWSER BACK: started
+        # with no browser running, an app window becomes the browser,
+        # without the restore, and you quit Chrome on purpose.
+        if any(is_chrome(a) for a in apps):
+            print(f"{ROSTER_OWED_WORD} {len(_owed)}")
     if _wrows:
         print(f"usher: and how to bring back {len(_wrows)} of "
               f"{len(rows)} window(s)")
@@ -9019,11 +9168,13 @@ def do_source_resume():
               f"running{_as}")
         return EXIT_OK
     n = roster_launch(apps, live, windows=wins, seen=seen)
+    # EACH OWED APP IS ASKED FOR ONCE (roster_carry).
+    roster_mark_offered()
     if not want and not n:
         print(f"usher: all {len(apps)} remembered app(s) are already "
               f"running{_as}")
         return EXIT_OK
-    print(f"usher: asked for {n} of {len(want)} missing app(s)"
+    print(f"usher: made {n} launch(es) for {len(want)} missing app(s)"
           + ((": " + " ".join(want)) if want else "")
           + (f", from {len(wins)} remembered window(s)" if wins else "")
           + _as)

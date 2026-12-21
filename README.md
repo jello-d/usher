@@ -128,6 +128,15 @@ every time you switched:
   title it happens to be wearing. Starts the browser per profile, with
   `--restore-last-session`, when the last session had Chrome windows and none
   is running.
+
+  **App windows** (Chrome apps such as Gmail or Calendar, app-id
+  `chrome-<id>-<profile>`) are started by their own desktop entries, after
+  the browser. Chrome does not restore them itself, even with
+  `--restore-last-session`, and they close whenever the browser exits. For
+  another account, an app window that closed because its browser exited is
+  kept in that account's roster as owed. Once the browser is back, usher
+  asks the account to reopen it, once: one you close again, or one that
+  fails to start, is let go.
 - **mux**: keys a [mux](https://github.com/jello-d/mux) terminal by the
   **command it runs** (`term:resume`, or `term:latch <host>:<session>`), so
   switching sessions inside a window does not forfeit its place. Relaunch
