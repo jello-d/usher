@@ -12484,6 +12484,43 @@ def _t_unique_sizes(ck):
        engine.clear_size((2498, 1702), [(2498, 1702)]) == (2492, 1702)
        and engine.clear_size((2498, 1702), [(2502, 1702)]) == (2498, 1702))
 
+    # NO SIZE NAMES A HELPER SURFACE, AND NO SIZE GOES BELOW THE FLOOR:
+    # wl-copy without data-control maps a 1x1 toplevel per copy, app-id
+    # "nil" in wayfire's IPC; 23 of them were "nudged" to -5x1, 1x-5 ...,
+    # which wayfire accepted and pixman logged as invalid (dragonfly
+    # 2026-12-21).
+    _nil = [_v(i, 1, 1, app="nil") for i in range(1, 5)]
+    ck("tiny-a-nil-app-id-is-no-app",
+       nudges([_v(1, 900, 700, app="nil"), _v(2, 900, 700, app="nil")],
+              {1: (900, 700), 2: (900, 700)}, set()) == []
+       and scope([_v(1, 900, 700, app="nil"), _v(2, 900, 700, app="nil")],
+                 lambda v: "x") == [])
+    _one = [_v(i, 1, 1) for i in range(1, 5)]
+    ck("tiny-1x1-surfaces-are-never-nudged",
+       nudges(_nil, _stable(_nil), set()) == []
+       and scope(_nil, lambda v: "x") == []
+       and nudges(_one, _stable(_one), set()) == []
+       and scope(_one, lambda v: 1 / 0) == [])
+    ck("tiny-a-nil-seed-keeps-its-size",
+       apart((900, 700), 9, "nil", [_v(1, 900, 700, app="nil")])
+       == (900, 700))
+    _sm = [_v(i, engine.NUDGE_MIN - 1, 700) for i in (1, 2)]
+    ck("tiny-below-the-floor-on-one-side-is-out",
+       nudges(_sm, _stable(_sm), set()) == []
+       and scope(_sm, lambda v: 1 / 0) == [])
+    _fl = engine.NUDGE_MIN
+    ck("tiny-no-step-takes-a-side-below-the-floor",
+       engine.clear_size((_fl + 6, _fl), [(_fl + 6, _fl)]) == (_fl, _fl)
+       and engine.clear_size((_fl, _fl), [(_fl, _fl)]) is None
+       and engine.clear_size((_fl + 3, 700), [(_fl + 3, 700)])
+       == (_fl + 3, 694))
+    _at = [_v(i, _fl, _fl) for i in (1, 2, 3)]
+    ck("tiny-at-the-floor-twins-get-no-size-under-it",
+       nudges(_at, _stable(_at), set()) == []
+       and all(min(s) >= _fl for _i, s in nudges(
+           [_v(i, _fl + 30, _fl + 30) for i in range(1, 12)],
+           {i: (_fl + 30, _fl + 30) for i in range(1, 12)}, set())))
+
     # THE DAEMON: settled, it resizes the newer twin keeping its position;
     # placing, it touches nothing.
     w = Watcher(launch=False)

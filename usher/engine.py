@@ -4094,6 +4094,29 @@ NUDGE_STEPS = ((-6, 0), (0, -6), (-12, 0), (0, -12), (-6, -6), (-18, 0),
 # on a 2500-wide window is invisible; the permutations exist so that four or
 # five windows of one size still each find a free one.
 
+NUDGE_MIN = 100  # px a side. A smaller toplevel is no window size names: a
+#                  clipboard tool's 1x1 focus surface (wl-copy without
+#                  data-control, dragonfly 2026-12-21, 23 at once) was
+#                  "nudged" to -5x1, which wayfire took and pixman logged as
+#                  an invalid rectangle. No step may shrink a side below it.
+
+
+def _sized(v):
+    """(app, (w, h)) for a toplevel whose size can tell it apart, else
+    None. PURE. Not a dialog, an app-id of its own (wayfire reports a
+    missing one as the string "nil"), and both sides at least NUDGE_MIN.
+    The one gate for size_nudges, nudge_scope and size_apart."""
+    if (v.get("parent", -1) or -1) != -1:
+        return None
+    app = (v.get("app-id") or "").lower()
+    if app in ("", "nil"):
+        return None
+    g = v.get("geometry") or {}
+    w, h = g.get("width") or 0, g.get("height") or 0
+    if w < NUDGE_MIN or h < NUDGE_MIN:
+        return None
+    return app, (int(round(w)), int(round(h)))
+
 
 def size_nudges(views, prev, tried, fixed=()):
     """Make every window's size unique within its app: [(vid, (w, h))] to
@@ -4130,23 +4153,20 @@ def size_nudges(views, prev, tried, fixed=()):
     whatever is left: no window is ever shrunk twice."""
     groups = {}
     for v in views:
-        if (v.get("parent", -1) or -1) != -1:
+        sz = _sized(v)
+        if not sz:
             continue
-        g = v.get("geometry") or {}
-        if not g.get("width") or not g.get("height"):
-            continue
-        size = (int(round(g["width"])), int(round(g["height"])))
+        app, size = sz
         if prev.get(v.get("id")) != size:
             continue
         movable = not (v.get("fullscreen") or v.get("sticky")
                        or v.get("minimized") or v.get("tiled-edges")
                        or v.get("id") in fixed
                        or any(t[0] == v.get("id") for t in tried))
-        groups.setdefault((v.get("app-id") or "").lower(), []).append(
-            (v.get("id"), size, movable))
+        groups.setdefault(app, []).append((v.get("id"), size, movable))
     out = []
     for app, ws in groups.items():
-        if not app or len(ws) < 2:
+        if len(ws) < 2:
             continue
         taken = [s for _v, s, m in ws if not m]
         for vid, size, _m in sorted((w for w in ws if w[2]),
@@ -4174,16 +4194,12 @@ def nudge_scope(views, ident_of):
     Signal) gains nothing from a nudge and is never touched."""
     groups = {}
     for v in views:
-        if (v.get("parent", -1) or -1) != -1:
-            continue
-        g = v.get("geometry") or {}
-        if not g.get("width") or not g.get("height"):
-            continue
-        groups.setdefault((v.get("app-id") or "").lower(), []).append(
-            (v, (int(round(g["width"])), int(round(g["height"])))))
+        sz = _sized(v)
+        if sz:
+            groups.setdefault(sz[0], []).append((v, sz[1]))
     out = []
     for app, ws in groups.items():
-        if not app or len(ws) < 2:
+        if len(ws) < 2:
             continue
         tied = [v for i, (v, s) in enumerate(ws)
                 if size_clashes(s, [t for j, (_w, t) in enumerate(ws)
@@ -4208,12 +4224,15 @@ def size_clashes(size, taken):
 
 def clear_size(size, taken):
     """`size` itself when it clashes with nothing in `taken`, else the
-    first NUDGE_STEPS shrink of it that does, else None. PURE."""
+    first NUDGE_STEPS shrink of it that does, else None. PURE. A step
+    that would take a side below NUDGE_MIN is never offered."""
     size = (int(size[0]), int(size[1]))
     if not size_clashes(size, taken):
         return size
     for dw, dh in NUDGE_STEPS:
         cand = (size[0] + dw, size[1] + dh)
+        if min(cand) < NUDGE_MIN:
+            continue
         if not size_clashes(cand, taken):
             return cand
     return None
@@ -4233,15 +4252,9 @@ def size_apart(size, vid, app, views):
     size of one already on that panel, stayed unnamed until the settled
     nudge 39s later and the next ask 38s after that). Giving it a size of
     its own as it is placed costs the same six pixels, minutes sooner."""
-    others = []
-    for w in views:
-        if w.get("id") == vid or (w.get("parent", -1) or -1) != -1:
-            continue
-        if (w.get("app-id") or "").lower() != (app or "").lower():
-            continue
-        g = w.get("geometry") or {}
-        if g.get("width") and g.get("height"):
-            others.append((int(round(g["width"])), int(round(g["height"]))))
+    others = [sz[1] for sz, w in ((_sized(w), w) for w in views)
+              if sz and w.get("id") != vid
+              and sz[0] == (app or "").lower()]
     return clear_size(size, others)
 
 
