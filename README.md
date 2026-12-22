@@ -316,6 +316,10 @@ usher cleanly reboot         # wind down, keeping the layout, then reboot
 usher cleanly login          # start the console session from a remote shell
 ```
 
+`cleanly` takes `login`, `logout`, `reboot` and `poweroff`, systemd's names,
+and the other common spellings of each: `logoff`, `sign-out`, `restart`,
+`shutdown` and so on (`usher cleanly` with no verb lists them all).
+
 A login you summoned is one you are **not sitting at**, so `usher cleanly
 login` refuses unless this box can actually lock its console, and the daemon
 locks it on arrival (before placing anything: placement works fine under a
@@ -464,7 +468,7 @@ Two rules that are easy to get backwards, both of them refusals:
   roster. Capture while the session is intact, before anything is torn down;
   an account captured after its apps are killed would otherwise record an
   empty desk, and the next login would restore nothing from a record that
-  looks perfectly valid. `usher cleanly logoff` does this in the right order.
+  looks perfectly valid. `usher cleanly logout` does this in the right order.
 - A resume **refuses rather than starting blind** when it cannot see what is
   already up, since starting a second copy of everything is worse than
   starting nothing.

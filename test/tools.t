@@ -160,6 +160,24 @@ printf '%s' "$_usage" | grep -qF "$_idiom" \
   || fail "cleanly's usage does not give the caller idiom"
 printf '%s' "$_usage" | grep -qi 'never return' \
   || fail "cleanly's usage does not say which verbs never return"
+# AND EVERY SPELLING `cleanly` ACCEPTS IS IN THE USAGE AND THE MAN PAGE.
+# `usher cleanly restart` was refused while a power menu's word for it was
+# "Restart" (dragonfly 2026-12-22). The man page lists each verb's aliases
+# as a second copy of cli.CLEANLY_VERBS, so it is held to the table here,
+# word for word and in order.
+printf '%s' "$_usage" | grep -qF 'restart' \
+  || fail "cleanly's usage does not list restart"
+PYTHONPATH="$HERE" python3 - "$HERE" <<'PYEOF' || fail "the man page's \
+cleanly aliases disagree with cli.CLEANLY_VERBS"
+import sys
+root = sys.argv[1]
+sys.path.insert(0, root)
+from usher.cli import CLEANLY_VERBS
+man = open(root + "/man/man1/usher.1").read()
+for verb, aliases in CLEANLY_VERBS.items():
+    want = f".B {verb}\n({', '.join(aliases)})"
+    assert want in man, f"man page lacks {want!r}"
+PYEOF
 
 # EVERY PUBLIC VERB HAS A MAN ENTRY, and nothing in that section is not a
 # verb. Same argument as the tunables above and found the same way: the user

@@ -226,7 +226,7 @@ capture while the layout is still true, stop the watcher so nothing overwrites
 that capture, then ask each app to exit cleanly under a bounded deadline. Does
 not reboot or log out. Always exits 0.
 .TP
-.B cleanly " login | logoff | reboot | shutdown [--force]"
+.B cleanly " login | logout | reboot | poweroff [--force]"
 Wind the session down and then take the action, so a reboot cannot lose
 the layout. REFUSES when it cannot reach the compositor while a session is
 running, since winding down without a capture would lose the thing this
@@ -237,13 +237,25 @@ overrides and says what is being given up.
 starts the console session from a remote shell, through the provider at
 .IR ~/.config/usher/session-start .
 .IP
+Each verb has other spellings, accepted the same:
+.B login
+(in, log-in, logon, signin, sign-in),
+.B logout
+(logoff, log-out, out, signout, sign-out),
+.B reboot
+(restart, bounce) and
+.B poweroff
+(shutdown, power-off, down). The canonical names are systemd's.
+.B halt
+is not one: systemd halts without cutting the power.
+.IP
 THE EXIT CONTRACT, which is what a caller must match.
 .B reboot
 and
-.B shutdown
+.B poweroff
 .I exec
 systemctl and so never return on success, while
-.B logoff
+.B logout
 signals the session and returns; a caller should not have to know which.
 A NON-ZERO EXIT MEANS usher DID NOT HAND OVER, so the caller should take the
 action itself. Zero means the end state is reached or under way, so it should
@@ -256,15 +268,15 @@ usher cleanly <verb> || <the caller's own fallback>
 On
 .B reboot
 and
-.B shutdown
+.B poweroff
 the exec makes the right-hand side unreachable; on
-.B logoff
+.B logout
 the zero return does. A non-zero exit is a refusal, or a
-.B logoff
+.B logout
 that found no process to signal, and in both the caller's fallback is wanted.
 Note the rule holds in ONE direction only: zero does not prove a handover
 happened, because a
-.B logoff
+.B logout
 with no session, and any
 .BR --dry-run ,
 also exit 0 with nothing to do. That is the direction a caller needs, and it

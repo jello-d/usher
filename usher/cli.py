@@ -57,7 +57,7 @@ VERBS = {
     "lock":            ("both", "lock the seated session, and verify it took"),
     "predict":         ("cli", "record what the next restore SHOULD produce"),
     "verify":          ("cli", "diff the live layout against a prediction"),
-    "cleanly":         ("cli", "login | logoff | reboot | shutdown"
+    "cleanly":         ("cli", "login | logout | reboot | poweroff"
                                " [--force]"),
     "reload":          ("both", "pick up new code, touch nothing else"),
     "stop":            ("both", "stop the daemon (SIGTERM, not pkill)"),
@@ -133,6 +133,40 @@ def session_start(action):
         engine.die_cannot(f"{PROG}: cannot run {path}: {e}")
 
 
+# THE VERBS OF `cleanly`, each canonical name with the other words that mean
+# it. The canonical names are systemd's and logind's (`systemctl reboot`,
+# `systemctl poweroff`, a session's log out), which are also what GNOME and
+# KDE call these in their menus ("Log Out", "Restart", "Power Off"). The
+# names usher shipped first (`logoff`, `shutdown`) stay as aliases for good:
+# tackup's power menu and logoff script call them.
+#
+# DELIBERATELY ABSENT: `halt` (systemd halts WITHOUT cutting power, so
+# mapping it to poweroff would lie), and suspend, hibernate and lock, which
+# end nothing and so need no wind-down.
+CLEANLY_VERBS = {
+    "login":    ("in", "log-in", "logon", "signin", "sign-in"),
+    "logout":   ("logoff", "log-out", "out", "signout", "sign-out"),
+    "reboot":   ("restart", "bounce"),
+    "poweroff": ("shutdown", "power-off", "down"),
+}
+
+
+def cleanly_verb(word):
+    """The canonical `cleanly` verb `word` names, or None. PURE."""
+    for verb, aliases in CLEANLY_VERBS.items():
+        if word == verb or word in aliases:
+            return verb
+    return None
+
+
+def cleanly_usage():
+    """The verb list for a usage message: each canonical name, then what
+    else is accepted for it. PURE, and derived, so it cannot drift from
+    the table."""
+    return "\n".join(f"  {v:9} (also: {', '.join(a)})"
+                     for v, a in CLEANLY_VERBS.items())
+
+
 def do_cleanly(args):
     """Enter and leave the session in good order.
 
@@ -148,26 +182,20 @@ def do_cleanly(args):
     # work. Taking args[0] made `-n` the verb and printed usage, which reads
     # like the dry run is unsupported rather than mis-parsed.
     positional = [a for a in args if not a.startswith("-")]
-    verb = positional[0] if positional else ""
-    aliases = {"login": "login", "in": "login",
-               "logoff": "logoff", "logout": "logoff", "out": "logoff",
-               "reboot": "reboot", "bounce": "reboot",
-               "shutdown": "shutdown", "poweroff": "shutdown",
-               "down": "shutdown"}
-    if verb not in aliases:
+    verb = cleanly_verb(positional[0] if positional else "")
+    if verb is None:
         # THE EXIT CONTRACT IS IN THE USAGE, because a caller reaching for
         # this sequence is deciding its own control flow and the asymmetry
-        # (reboot and shutdown exec; logoff returns) is otherwise only
+        # (reboot and poweroff exec; logout returns) is otherwise only
         # visible in this source. tackup had the wrong belief about it for as
         # long as its power menu existed.
-        engine.die_cannot(f"usage: {PROG} cleanly [-n] [--force] "
-                 "login | logoff | reboot | shutdown\n"
-                 "  reboot and shutdown EXEC systemctl and never return on\n"
-                 "  success; logoff signals the session and returns. A"
+        engine.die_cannot(f"usage: {PROG} cleanly [-n] [--force] <verb>\n"
+                 + cleanly_usage() + "\n"
+                 "  reboot and poweroff EXEC systemctl and never return on\n"
+                 "  success; logout signals the session and returns. A"
                  " non-zero\n"
                  "  exit means usher did NOT hand over, so one idiom covers\n"
                  f"  all three:  {PROG} cleanly <verb> || <your fallback>")
-    verb = aliases[verb]
     # ENTERING IS THE ONE THAT RUNS WITH NO SESSION, so it must not meet any of
     # the checks below, every one of which would refuse for the very reason it
     # is being run.
@@ -392,7 +420,7 @@ def _leave_plan(verb, reachable, session_present, force=False):
         no         YES      any     YES      forced     and you said so
         no         no       reboot   no      no-session refuse, name --force
         no         no       reboot   YES     forced
-        no         no       logoff   -       nothing    nothing to end
+        no         no       logout   -       nothing    nothing to end
 
     IT REFUSES WHEN IT CANNOT SEE A SESSION rather than proceeding, because
     THE COSTS ARE NOT SYMMETRIC: refusing wrongly costs one extra word typed,
@@ -404,12 +432,12 @@ def _leave_plan(verb, reachable, session_present, force=False):
     one verb for one intention instead of growing a second spelling, and makes
     the risk the caller's stated choice rather than usher's guess.
 
-    `logoff` NEEDS NO FORCE, because with no session there is nothing to end:
+    `logout` NEEDS NO FORCE, because with no session there is nothing to end:
     the desired state already holds, and nothing is lost by saying so.
     """
     if reachable:
         return "wind-down"
-    if verb == "logoff" and not session_present:
+    if verb == "logout" and not session_present:
         return "nothing"
     if force:
         return "forced"
@@ -488,14 +516,14 @@ def _cleanly_leave(verb, dry, force=False):
         if dry:
             print(f"{PROG}: would {verb} (forced, no wind-down)")
             return 0
-        if verb == "logoff":
+        if verb == "logout":
             sid, msg = _end_session()
             print(f"{PROG}: {msg}",
                   file=sys.stderr if sid is None else sys.stdout)
             return 0 if sid else 1
         return _hand_over_power(verb)
     if dry:
-        if verb == "logoff":
+        if verb == "logout":
             _t, msg = _end_session(dry=True)
             print(f"{PROG}: would wind down, then {msg}")
             return 0
@@ -505,7 +533,7 @@ def _cleanly_leave(verb, dry, force=False):
     if rc:
         print(f"{PROG}: wind-down reported {rc}; continuing to {verb}",
               file=sys.stderr)
-    if verb == "logoff":
+    if verb == "logout":
         # Ending the session makes the display manager bring its greeter back,
         # which is what makes `usher cleanly login` usable again afterwards.
         sid, msg = _end_session()
@@ -523,7 +551,7 @@ def _hand_over_power(verb):
     """
     print(f"{PROG}: {verb}")
     cmd = {"reboot": ["systemctl", "reboot"],
-           "shutdown": ["systemctl", "poweroff"]}[verb]
+           "poweroff": ["systemctl", "poweroff"]}[verb]
     os.execvp(cmd[0], cmd)
 
 

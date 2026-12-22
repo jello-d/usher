@@ -8469,6 +8469,69 @@ def _t_cli_split(ck):
     # The service verbs stay off the CLI and vice versa: this is the split.
     ck("watch-is-the-services", cli.VERBS["watch"][0] == "mgr")
     ck("cleanly-is-the-humans", cli.VERBS["cleanly"][0] == "cli")
+    # THE VERBS OF `cleanly`: canonical names (systemd's and the desktops'),
+    # every alias one of them, and the four usher shipped first accepted for
+    # good, since tackup's power menu and logoff script call them.
+    _cv = cli.cleanly_verb
+    ck("cleanly-canonical-names",
+       sorted(cli.CLEANLY_VERBS) == ["login", "logout", "poweroff", "reboot"]
+       and all(_cv(v) == v for v in cli.CLEANLY_VERBS))
+    ck("cleanly-the-first-four-names-still-work",
+       [_cv(w) for w in ("login", "logoff", "reboot", "shutdown")]
+       == ["login", "logout", "reboot", "poweroff"])
+    ck("cleanly-common-spellings-are-accepted",
+       [_cv(w) for w in ("logout", "log-out", "sign-out", "restart",
+                         "power-off", "sign-in")]
+       == ["logout", "logout", "logout", "reboot", "poweroff", "login"])
+    _all = [w for v, a in cli.CLEANLY_VERBS.items() for w in (v,) + a]
+    ck("cleanly-no-word-means-two-things", len(_all) == len(set(_all)))
+    ck("cleanly-halt-and-unknown-words-are-refused",
+       _cv("halt") is None and _cv("suspend") is None and _cv("") is None
+       and _cv("Reboot") is None)
+    ck("cleanly-usage-lists-every-word",
+       all(w in cli.cleanly_usage() for w in _all))
+    import contextlib as _cctx
+    import io as _cio
+    # AND do_cleanly ROUTES THROUGH IT: an alias reaches the leave path as
+    # its canonical verb, and an unknown word gets the usage.
+    _r_leave = cli._cleanly_leave
+    _went = []
+    try:
+        cli._cleanly_leave = lambda v, d, f=False: _went.append(v) or 0
+        for _w in ("restart", "shutdown", "logoff", "-n", "sign-out"):
+            # A REFUSED WORD EXITS (die_cannot), and it must fail THIS
+            # check by name rather than end the whole selftest.
+            try:
+                with _cctx.redirect_stderr(_cio.StringIO()):
+                    cli.do_cleanly([_w] if _w != "-n"
+                                   else ["-n", "poweroff"])
+            except SystemExit:
+                _went.append(("refused", _w))
+        _err = _cio.StringIO()
+        try:
+            with _cctx.redirect_stderr(_err):
+                cli.do_cleanly(["halt"])
+            _refused = False
+        except SystemExit:
+            _refused = True
+    finally:
+        cli._cleanly_leave = _r_leave
+    ck("cleanly-an-alias-leaves-as-its-canonical-verb",
+       _went == ["reboot", "poweroff", "logout", "poweroff", "logout"])
+    ck("cleanly-an-unknown-verb-prints-the-usage",
+       _refused and "restart" in _err.getvalue())
+    # AND BOTH POWER VERBS EXEC THE RIGHT systemctl.
+    _r_exec = os.execvp
+    _ex = []
+    try:
+        os.execvp = lambda f, a: _ex.append(a)
+        with _cctx.redirect_stdout(_cio.StringIO()):
+            cli._hand_over_power("reboot")
+            cli._hand_over_power("poweroff")
+    finally:
+        os.execvp = _r_exec
+    ck("cleanly-power-verbs-exec-systemctl",
+       _ex == [["systemctl", "reboot"], ["systemctl", "poweroff"]])
     ck("selftest-is-for-both", cli.VERBS["selftest"][0] == "both")
     # AND `save` MUST GO THROUGH do_save, which is the one thing every
     # do_save check cannot say: reverting this one line to `do_capture()`
@@ -8778,7 +8841,7 @@ def _t_cli_split(ck):
     # a session is the refusal this protection exists for; unreachable with NO
     # session has nothing to lose, so blocking the power action protects
     # nothing and only strands the machine.
-    for _v in ("reboot", "shutdown", "logoff"):
+    for _v in ("reboot", "poweroff", "logout"):
         ck(f"reachable-{_v}-winds-down",
            _c._leave_plan(_v, True, True) == "wind-down")
         ck(f"unreachable-with-a-session-refuses-{_v}",
@@ -8790,7 +8853,7 @@ def _t_cli_split(ck):
     ck("no-session-still-refuses-rather-than-guessing",
        _c._leave_plan("reboot", False, False) == "no-session")
     ck("no-session-shutdown-also-refuses",
-       _c._leave_plan("shutdown", False, False) == "no-session")
+       _c._leave_plan("poweroff", False, False) == "no-session")
     # --force IS THE EXPLICIT OVERRIDE, and it works from BOTH refusals: the
     # one where a session was found (you are choosing to lose it) and the one
     # where none was (there should be nothing to lose). Same verb either way.
@@ -8805,8 +8868,8 @@ def _t_cli_split(ck):
     # logoff is the one verb with nothing to do when there is no session, so
     # it needs no force and must NOT fall through to a power action.
     ck("no-session-logoff-does-nothing-and-needs-no-force",
-       _c._leave_plan("logoff", False, False) == "nothing"
-       and _c._leave_plan("logoff", False, False, True) == "nothing")
+       _c._leave_plan("logout", False, False) == "nothing"
+       and _c._leave_plan("logout", False, False, True) == "nothing")
     # THE EXIT CONTRACT, which is the half the matrix above says nothing about
     # and the half a CALLER has to match. Asked for by tackup (T1 in
     # `_usher-requests-tackup.md`) after its power menu carried a wrong belief
@@ -8850,7 +8913,7 @@ def _t_cli_split(ck):
             rc = e.code if isinstance(e.code, int) else 1
         # OBSERVED, NOT INFERRED, and the first version got this wrong in the
         # one way that matters: it derived the handover from the arguments
-        # (`verb == "logoff" and sid is not None`), which calls the
+        # (`verb == "logout" and sid is not None`), which calls the
         # nothing-to-do cell a handover and so failed the very check that
         # cell exists for. Ask what the code DID.
         did_end = bool(ended) and sid is not None and not ended[0]
@@ -8860,17 +8923,17 @@ def _t_cli_split(ck):
         cells = [
             # verb      reach  present force  sid   dry
             ("reboot",   True,  True,  False, 7,    False),
-            ("shutdown", True,  True,  False, 7,    False),
-            ("logoff",   True,  True,  False, 7,    False),
-            ("logoff",   True,  True,  False, None, False),
+            ("poweroff", True,  True,  False, 7,    False),
+            ("logout",   True,  True,  False, 7,    False),
+            ("logout",   True,  True,  False, None, False),
             ("reboot",   False, True,  False, 7,    False),
-            ("logoff",   False, True,  False, 7,    False),
+            ("logout",   False, True,  False, 7,    False),
             ("reboot",   False, False, False, 7,    False),
-            ("logoff",   False, False, False, 7,    False),
+            ("logout",   False, False, False, 7,    False),
             ("reboot",   False, False, True,  7,    False),
             ("reboot",   False, True,  True,  7,    False),
             ("reboot",   True,  True,  False, 7,    True),
-            ("logoff",   True,  True,  False, 7,    True),
+            ("logout",   True,  True,  False, 7,    True),
         ]
         bad = []
         for _v, _r, _p, _f, _s, _d in cells:
@@ -8887,19 +8950,19 @@ def _t_cli_split(ck):
         ck("leave-reachable-reboot-hands-over-and-is-zero",
            _leave("reboot", True, True) == (0, True))
         ck("leave-reachable-logoff-is-zero-when-it-signalled",
-           _leave("logoff", True, True) == (0, True))
+           _leave("logout", True, True) == (0, True))
         # THE GAP A CALLER'S BACKSTOP IS FOR: wound down, capture taken, and
         # no process found to signal. _end_session reports 0 when it
         # SIGNALLED something, not when the session demonstrably ended.
         ck("leave-logoff-with-no-target-is-nonzero-so-the-caller-acts",
-           _leave("logoff", True, True, sid=None) == (1, False))
+           _leave("logout", True, True, sid=None) == (1, False))
         # A REFUSAL IS `EXIT_CANNOT`, NOT `EXIT_FAIL`, and the difference is
         # the published taxonomy rather than taste: usher could not SEE the
         # session, so nothing was assessed, which the man page names for 2
         # in as many words ("no visible session"). Asserted against the
         # CONSTANTS, so a later change to their values cannot make this
         # check quietly describe something else.
-        for _v in ("reboot", "logoff"):
+        for _v in ("reboot", "logout"):
             ck(f"leave-refusal-is-nonzero-and-hands-over-nothing-{_v}",
                _leave(_v, False, True) == (engine.EXIT_CANNOT, False))
         ck("leave-no-session-reboot-is-nonzero-and-hands-over-nothing",
@@ -8911,11 +8974,11 @@ def _t_cli_split(ck):
         # the ability to tell "usher is blind" from "usher tried".
         ck("leave-blind-and-tried-are-different-codes",
            _leave("reboot", False, True)[0]
-           != _leave("logoff", True, True, sid=None)[0])
+           != _leave("logout", True, True, sid=None)[0])
         # ...and the one zero WITHOUT a handover, which is why the rule only
         # runs one way: there is nothing to end, so a caller must NOT act.
         ck("leave-no-session-logoff-is-zero-with-nothing-done",
-           _leave("logoff", False, False) == (0, False))
+           _leave("logout", False, False) == (0, False))
         ck("leave-force-hands-over", _leave("reboot", False, False, True)
            == (0, True))
         # A DRY RUN NEVER HANDS OVER AND NEVER REPORTS FAILURE, or `-n` would
@@ -8923,7 +8986,7 @@ def _t_cli_split(ck):
         ck("leave-dry-run-reboot-is-zero-and-does-nothing",
            _leave("reboot", True, True, dry=True) == (0, False))
         ck("leave-dry-run-logoff-is-zero-and-does-nothing",
-           _leave("logoff", True, True, dry=True) == (0, False))
+           _leave("logout", True, True, dry=True) == (0, False))
     finally:
         (engine.connect, engine.do_wind_down, _c._no_session_here,
          _c._end_session, _c._hand_over_power) = _saved
