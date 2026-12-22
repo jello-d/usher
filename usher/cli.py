@@ -144,10 +144,13 @@ def session_start(action):
 # mapping it to poweroff would lie), and suspend, hibernate and lock, which
 # end nothing and so need no wind-down.
 CLEANLY_VERBS = {
-    "login":    ("in", "log-in", "logon", "signin", "sign-in"),
-    "logout":   ("logoff", "log-out", "out", "signout", "sign-out"),
+    "login":    ("in", "log-in", "logon", "signin", "sign-in", "signon",
+                 "sign-on"),
+    "logout":   ("logoff", "log-off", "log-out", "out", "signout",
+                 "sign-out"),
     "reboot":   ("restart", "bounce"),
-    "poweroff": ("shutdown", "power-off", "down"),
+    "poweroff": ("shutdown", "power-off", "powerdown", "power-down",
+                 "down"),
 }
 
 

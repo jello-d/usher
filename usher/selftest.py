@@ -8481,8 +8481,10 @@ def _t_cli_split(ck):
        == ["login", "logout", "reboot", "poweroff"])
     ck("cleanly-common-spellings-are-accepted",
        [_cv(w) for w in ("logout", "log-out", "sign-out", "restart",
-                         "power-off", "sign-in")]
-       == ["logout", "logout", "logout", "reboot", "poweroff", "login"])
+                         "power-off", "sign-in", "signon", "sign-on",
+                         "log-off", "powerdown", "power-down")]
+       == ["logout", "logout", "logout", "reboot", "poweroff", "login",
+           "login", "login", "logout", "poweroff", "poweroff"])
     _all = [w for v, a in cli.CLEANLY_VERBS.items() for w in (v,) + a]
     ck("cleanly-no-word-means-two-things", len(_all) == len(set(_all)))
     ck("cleanly-halt-and-unknown-words-are-refused",
