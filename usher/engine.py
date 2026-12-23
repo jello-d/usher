@@ -4433,7 +4433,8 @@ def human_age(seconds):
     roster's age."""
     return (f"{seconds / 86400:.1f} day(s)" if seconds >= 86400
             else f"{seconds / 3600:.1f} hour(s)" if seconds >= 3600
-            else f"{seconds / 60:.0f} minute(s)")
+            else f"{seconds / 60:.0f} minute(s)" if seconds >= 90
+            else f"{seconds:.0f} second(s)")
 
 
 def forgive_dormancy(kb, now, floor=DORMANT_FLOOR):
@@ -6518,11 +6519,10 @@ def ask_sources_to_capture(lv=None):
     its roster by reading its own windows through its own display socket, so
     it can only do it while that socket exists. A logout that stops the
     graphical session target first (tackup's session-logoff, for the portal
-    race) removes the enclave's display before `cleanly logoff` runs, and its
-    capture is refused: measured on dragonfly 2026-11-12, every logout,
-    "WAYLAND_DISPLAY names /run/severance/titan/wayland-0, which does not
-    exist". So the caller runs this FIRST, and the wind-down's own ask then
-    finds the roster already written. Never fatal."""
+    race) removes the enclave's display before `cleanly logoff` runs. So the
+    caller runs this FIRST. The wind-down still asks (it cannot know this
+    ran), and the account answers `gone` with its roster's age, which is
+    logged as that, not as a refusal. Never fatal."""
     try:
         lv = ipc().list_views(filter_mapped_toplevel=True) if lv is None \
             else lv
@@ -7931,6 +7931,28 @@ _SOURCE_REKEY = {}
 # roster_carry), drained by the worker, which then asks for a resume.
 _SOURCE_OWED = {}
 
+# A CAPTURE ASKED AFTER THE ACCOUNT'S DISPLAY WENT: `gone <roster age
+# seconds|->`. Said by the account, so the owner logs it as what it is
+# rather than as a refusal; the sources that last said it, for the
+# window-identity report.
+SOURCE_GONE_WORD = "gone"
+_SOURCE_GONE = set()
+
+
+def parse_source_gone(text):
+    """The roster's age in seconds (None when it has none) if the account
+    said its display is gone, else False. PURE."""
+    for ln in (text or "").splitlines():
+        w = ln.split()
+        if len(w) == 2 and w[0] == SOURCE_GONE_WORD:
+            if w[1] == "-":
+                return None
+            try:
+                return float(w[1])
+            except ValueError:
+                continue
+    return False
+
 
 def parse_source_owed(text):
     """n from a source's `owed <n>` line, else 0. PURE. A count and
@@ -8226,7 +8248,7 @@ def forget_source_window(vid):
         del _SOURCE_FIRST[k]
 
 
-def source_window_report(views, windows):
+def source_window_report(views, windows, gone=None):
     """How many of this source's windows the owner can now tell apart. PURE.
 
     A MEASUREMENT RATHER THAN A SILENT CAPABILITY, because the join rate is
@@ -8259,7 +8281,13 @@ def source_window_report(views, windows):
     reported beside the rate rather than counted as a miss.
     """
     out = []
+    gone = _SOURCE_GONE if gone is None else gone
     for src in sorted(set(windows) | {s for s in map(source_of, views) if s}):
+        if src in gone and src not in windows:
+            # NOTHING WAS ASKED OF IT TO MEASURE: "0 of 0" would read as the
+            # two ends disagreeing.
+            out.append(f"{src}: not measured, its display was already gone")
+            continue
         fps = windows.get(src) or {}
         mine = [v for v in views if source_of(v) == src]
         live = {toplevel_identifier_of(v) or "" for v in mine}
@@ -8518,6 +8546,17 @@ def _trigger_one(src, action, path, run, views, windows):
     _h = ready.parse_healed(r.stdout) if _ro else None
     if _h:
         source_healed(src, _h)
+    _gone = (parse_source_gone(r.stdout) if action == "capture"
+             else False)
+    if _gone is not False and r.returncode != 0:
+        _SOURCE_GONE.add(src)
+        logline(f"  {src} capture: its display is already gone, so it "
+                f"keeps the roster it has"
+                + ("" if _gone is None
+                   else f", captured {human_age(_gone)} ago"))
+        return 0
+    if action == "capture":
+        _SOURCE_GONE.discard(src)
     if r.returncode != 0:
         if _ro and _ro[0] not in ready.LAUNCH:
             logline(f"  {src} {action}: NOT STARTED, its session "
@@ -9332,6 +9371,17 @@ def do_source_capture():
     a fresh false positive on any box with no hook. The convenience was for a
     one-time integration that has now happened."""
     rows, why = toplevels.list_toplevels()
+    if why and toplevels.display_gone():
+        # NOT A FAILURE TO REPORT AS ONE: the session ended before this was
+        # asked (a logoff that stopped the session target, then a wind-down
+        # that asks every account with windows still listed). The roster
+        # already written stays, and the owner is told how old it is.
+        _ra = roster_age()
+        print(f"{SOURCE_GONE_WORD} {'-' if _ra is None else f'{_ra:.0f}'}")
+        print("usher: this account's display is already gone; keeping the "
+              "roster" + ("" if _ra is None
+                          else f" captured {human_age(_ra)} ago"))
+        return EXIT_CANNOT
     if why:
         print(f"usher: cannot read this account's own windows: {why}",
               file=sys.stderr)

@@ -96,6 +96,23 @@ def standard_runtime_dir(euid=None):
     return f"/run/user/{os.geteuid() if euid is None else euid}"
 
 
+def display_gone(env=None):
+    """True when this process was TOLD its display (WAYLAND_DISPLAY is set)
+    and the socket it names is not there: a session that has ended, not one
+    that cannot be found. The caller may say so plainly; anything else that
+    stops a read is a real failure."""
+    e = os.environ if env is None else env
+    name = e.get("WAYLAND_DISPLAY") or ""
+    if not name:
+        return False
+    if not name.startswith("/"):
+        run = e.get("XDG_RUNTIME_DIR") or ""
+        if not run:
+            return False
+        name = os.path.join(run, name)
+    return not os.path.exists(name)
+
+
 def wayland_socket(env=None):
     """(path, why) for THIS process's own display socket.
 

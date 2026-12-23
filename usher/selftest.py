@@ -6918,6 +6918,93 @@ def _fake_compositor(path, offer=True, rows=(), stop_after_bind=False):
     return srv, t
 
 
+def _t_source_gone(ck):
+    """A capture asked after the account's display went (a logoff that
+    stopped the session first) is said as that, with the roster's age, not
+    logged as a refusal, and is not measured as "0 of 0"."""
+    from . import toplevels as _tl
+    with tempfile.TemporaryDirectory() as d:
+        _sock = os.path.join(d, "wayland-0")
+        open(_sock, "w").close()
+        ck("gone-a-named-display-that-is-missing",
+           _tl.display_gone({"WAYLAND_DISPLAY": d + "/wayland-9"})
+           and _tl.display_gone({"WAYLAND_DISPLAY": "wayland-9",
+                                 "XDG_RUNTIME_DIR": d}))
+        ck("gone-not-when-present-or-never-named",
+           not _tl.display_gone({"WAYLAND_DISPLAY": _sock})
+           and not _tl.display_gone({"WAYLAND_DISPLAY": "wayland-0",
+                                     "XDG_RUNTIME_DIR": d})
+           and not _tl.display_gone({})
+           and not _tl.display_gone({"XDG_RUNTIME_DIR": d + "/none"})
+           and not _tl.display_gone({"WAYLAND_DISPLAY": "wayland-9"}))
+        real = (engine.STATE, _tl.list_toplevels, _tl.display_gone)
+        try:
+            engine.STATE = d
+            engine.save_roster(["slack"])
+            _tl.list_toplevels = lambda *a, **k: ([], "no socket")
+            _tl.display_gone = lambda *a, **k: True
+            _rc = []
+            _o = _capture_out(lambda: _rc.append(
+                engine.do_source_capture()))
+            ck("gone-the-account-says-so-and-keeps-its-roster",
+               _rc == [engine.EXIT_CANNOT]
+               and engine.parse_source_gone(_o) is not False
+               and engine.load_roster()[0] == ["slack"]
+               and "second(s) ago" in _o)
+            _tl.display_gone = lambda *a, **k: False
+            _e = io.StringIO()
+            with contextlib.redirect_stderr(_e):
+                _o = _capture_out(engine.do_source_capture)
+            ck("gone-any-other-failure-is-still-a-refusal",
+               engine.parse_source_gone(_o) is False
+               and "cannot read" in _e.getvalue())
+        finally:
+            engine.STATE, _tl.list_toplevels, _tl.display_gone = real
+        ck("gone-line-parses",
+           engine.parse_source_gone("x\ngone 3\n") == 3.0
+           and engine.parse_source_gone("gone -") is None
+           and engine.parse_source_gone("gone x\nnope") is False)
+        ck("gone-ages-in-seconds-below-a-minute-and-a-half",
+           engine.human_age(1) == "1 second(s)"
+           and engine.human_age(120) == "2 minute(s)")
+
+        class _Res:
+            def __init__(self, rc, out):
+                self.returncode, self.stdout, self.stderr = rc, out, "x"
+        h = os.path.join(d, "hook")
+        with open(h, "w") as f:
+            f.write("#!/bin/sh\n")
+        os.chmod(h, 0o755)
+        _logs, _rl = [], engine.logline
+        engine.logline = _logs.append
+        try:
+            engine.source_trigger(["titan"], "capture", hook=h, views=[],
+                                  run=lambda *a, **k: _Res(2, "gone 1\n"))
+            ck("gone-the-owner-logs-it-plainly-not-as-refused",
+               any("already gone" in m and "1 second(s) ago" in m
+                   for m in _logs)
+               and not any("refused" in m for m in _logs))
+            _v = [{"id": 1, "pid": -1, "app-id": "slack", "_source": "titan"}]
+            _real_so = engine.source_of
+            engine.source_of = lambda v: v.get("_source")
+            try:
+                _gone_rep = engine.source_window_report(_v, {})
+                _capture_out(lambda: engine.source_trigger(
+                    ["titan"], "capture", hook=h, views=[],
+                    run=lambda *a, **k: _Res(0, "")))
+                _back_rep = engine.source_window_report(_v, {})
+            finally:
+                engine.source_of = _real_so
+            ck("gone-is-not-measured-as-zero-of-zero",
+               _gone_rep == ["titan: not measured, its display was "
+                             "already gone"])
+            ck("gone-clears-on-a-capture-that-answers",
+               "0 of 0" in _back_rep[0])
+        finally:
+            engine.logline = _rl
+            engine._SOURCE_GONE.discard("titan")
+
+
 def _t_session_ready(ck):
     """An account's resume waits for its session (usher/ready.py): the
     wait's outcomes on systemd's events, and what the owner does with each.
@@ -20363,7 +20450,7 @@ def selftest():
                      _t_size_slots,
                      _t_terminals, _t_cli_split,
                      _t_launch_source, _t_network_hold,
-                     _t_session_ready,
+                     _t_session_ready, _t_source_gone,
                      _t_relaunch, _t_chrome, _t_chrome_sizes, _t_learn,
                      _t_geometry, _t_placement, _t_snapshots, _t_undo,
                      _t_profiles,
