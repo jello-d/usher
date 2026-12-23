@@ -18423,7 +18423,9 @@ def _t_stacking(ck):
        _w == [{"index": 1, "output": "eDP-1", "views": [3, 4]},
               {"index": 2, "output": None, "views": [7, 8]}])
     ck("stacking-read-says-whether-events-are-sent",
-       S.read(_Sock(get=dict(_GOT, event=S.EVENT)))[1] is True
+       S.read(_Sock(get=dict(_GOT, events=[S.EVENT])))[1] is True
+       and S.read(_Sock(get=dict(_GOT, events=["other#"])))[1] is False
+       and S.read(_Sock(get=dict(_GOT, events=S.EVENT)))[1] is False
        and S.read(_Sock(get=_GOT))[1] is False)
     # THE EVENT: one set's entry; anything else is not one
     _ev = {"event": S.EVENT, "index": 2, "output-id": 3, "output": "DP-9",
@@ -18530,7 +18532,7 @@ def _stacking_watcher_cells(ck, Watcher, _ws, _Sock, _GOT, _NSM):
         # A PLUGIN WITHOUT EVENTS is read every tick; one with them only
         # when the safety read is due
         w._poll_stacking(_yes)
-        _ed = _Sock(get=dict(_GOT, event="stacking-changed#"))
+        _ed = _Sock(get=dict(_GOT, events=["stacking-changed#"]))
         w._poll_stacking(_ed)
         w._poll_stacking(_ed)
         ck("stacking-poll-reads-each-tick-only-without-events",

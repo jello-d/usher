@@ -40,8 +40,11 @@ unmap, a move between sets), carrying that set's entry exactly as `get` does:
      "output": name|null, "views": [ids bottom to top]}
 
 A set that vanished is sent once with views [] and output null. A plugin that
-sends the event says so in `get` ("event": "stacking-changed#"); one that
-does not is read by polling. ipc-rules accepts any `#` name in a watch list,
+sends the event says so in `get` ("events": ["stacking-changed#"]); one that
+does not is read by polling. NEVER A TOP-LEVEL "event" KEY IN A REPLY:
+pywayfire files any message carrying one as an event and goes on waiting, so
+the first build that said it that way timed out on every `get` (live,
+2026-12-23). ipc-rules accepts any `#` name in a watch list,
 so subscribing is harmless when no plugin is there to send it.
 """
 
@@ -113,7 +116,8 @@ def parse_get(reply):
 
 def sends_events(reply):
     """True when the plugin that answered `get` also sends EVENT. PURE."""
-    return isinstance(reply, dict) and reply.get("event") == EVENT
+    ev = reply.get("events") if isinstance(reply, dict) else None
+    return isinstance(ev, list) and EVENT in ev
 
 
 def read(sock):
