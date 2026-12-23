@@ -591,6 +591,24 @@ app-id against THIS account's own desktop registry. Refuses rather than
 starting blind when it cannot see what is already up, since starting a second
 copy of everything is worse than starting nothing.
 .IP
+When the account has
+.IR ~/.config/usher/session-ready ,
+it first starts the systemd user target that file names (its first line that
+is not blank or a comment;
+.B usher-session-ready.target
+when there is none) and waits, on the manager's own job events, for that
+start to end. Reached: the apps start. Ended any other way: nothing starts,
+and why is in that account's journal. No such unit: usher says so and starts
+nothing. What the target requires is the integrator's to define. Without the
+file the resume starts at once. The request lapses after
+.BR USHER_READY_EXPIRY ,
+and ends the moment the caller closes its end of the pipe. The owner logs
+the outcome, shows a wait and a resume that could not start in the tray and in
+.BR "usher doctor" ,
+asks again on
+.BR "usher release" ,
+and arms place mode when a wait ends ready.
+.IP
 Both verbs are internal: they are hidden from the usage text and refused by
 the
 .B usher
@@ -891,6 +909,13 @@ Hard cap on the place window, whatever the other two say. It bounds a restore
 that keeps producing windows; past it, a window that MAPPED while placing is
 still owed one placement when it first becomes identifiable, so a late
 identity does not depend on this.
+.TP
+.BI USHER_READY_EXPIRY " 300"
+Seconds an account's resume stays valid while it waits for that account's
+session to be ready (see
+.BR "ANOTHER ACCOUNT'S WINDOWS" ).
+Not a guess at when it will be ready: a request older than this belongs to a
+login that is over, so it starts nothing and the tray says so.
 .TP
 .BI USHER_DOCK_HOLD " 20"
 Seconds that a monitor arriving or leaving suppresses capture for. A dock

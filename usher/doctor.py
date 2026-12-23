@@ -257,6 +257,27 @@ def source_seam_report(sources, reachable, apps, roster_why, hook=""):
     return rows
 
 
+def resume_report(waiting, resumed, now=None):
+    """[(level, message)] for each account's resume: one being waited for,
+    and how each last one ended (usher/ready.py). PURE."""
+    now = time.time() if now is None else now
+    rows = []
+    for src in sorted(waiting):
+        rows.append(("OK", f"{src}: waiting {now - waiting[src]['since']:.0f}s"
+                           " for its session before starting its apps"))
+    for src in sorted(resumed):
+        r = resumed[src]
+        when = f"{(now - r.get('at', now)) / 60:.0f} min ago"
+        lvl = "WARN" if r["outcome"] in engine.RESUME_BLOCKED else "OK"
+        rows.append((lvl, f"{src}: last resume {when}: {r['outcome']} "
+                          f"after {r.get('seconds', 0):.0f}s "
+                          f"({r.get('detail', '')})"))
+        if lvl == "WARN":
+            rows.append(("WARN", f"{src}: its apps were NOT started; "
+                                 "`usher release` asks again"))
+    return rows
+
+
 def _doctor_contracts(out, snap=None):
     """The cross-tool assumptions. These are the ones that break in SILENCE,
     because they live in another repo's output format."""
@@ -296,6 +317,9 @@ def _doctor_contracts(out, snap=None):
         # section: `[OK]` and `[WARN]` differ by two characters, so padding
         # the bracketed word rather than the level is what keeps the column.
         out(f"  {'[' + _lvl + ']':<6} {_msg}" if _lvl else f"{'':9}{_msg}")
+    for _lvl, _msg in resume_report(engine.load_waiting(),
+                                    engine.load_resumed()):
+        out(f"  {'[' + _lvl + ']':<6} {_msg}")
     # RESOLVED BY PATH, never a prefix, and not a third copy of the name: this
     # hardcoded `~/.local/bin/mux` and reported mux ABSENT on a box where mux
     # had simply moved to a machine-wide install. Reporting the path it FOUND

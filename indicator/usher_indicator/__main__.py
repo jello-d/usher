@@ -223,7 +223,17 @@ def _triangle(d, s, base=_BASE):
                  cx + w / 2, g0 + (g1 - g0) * 0.78 + w], fill=ink)
 
 
-def _tile(state, arc, size, transposing=False, phase=0, held=False):
+def _hourglass(d, s):
+    # AN ACCOUNT WAITING FOR ITS SESSION: an amber hourglass, so it reads
+    # as "on its way" where the triangle reads as "needs you".
+    g0, g1 = s * 0.24, s * 0.76
+    cx, cy = s / 2.0, s / 2.0
+    fill = _WARN + (0xFF,)
+    d.polygon([(g0, g0), (g1, g0), (cx, cy)], fill=fill)
+    d.polygon([(cx, cy), (g1, g1), (g0, g1)], fill=fill)
+
+
+def _tile(state, arc, size, transposing=False, phase=0, held=None):
     s = size
     base = _BASE
     img = Image.new("RGBA", (s, s), (0, 0, 0, 0))
@@ -239,6 +249,9 @@ def _tile(state, arc, size, transposing=False, phase=0, held=False):
         d.rounded_rectangle([0, 0, s - 1, s - 1], r,
                             fill=_screen(state, base), outline=frame,
                             width=fw)
+    if held == "waiting":
+        _hourglass(d, s)
+        return img
     if held:
         _triangle(d, s, base)
         return img
@@ -260,7 +273,7 @@ def _to_argb(img):
 
 
 def icon_pixmap(state, arc, sizes=(22, 32, 48), transposing=False,
-                phase=0, held=False):
+                phase=0, held=None):
     out = []
     for s in sizes:
         t = _tile(state, arc, s, transposing, phase, held)
@@ -333,18 +346,26 @@ def read_status():
 
 
 def read_held():
-    """Is anything waiting for the network? The daemon's `held` list, from
-    the same status file, judged by the same staleness: a stale file is a
-    daemon that is not running, and a hold nobody can release is not shown
-    as one somebody can."""
+    """What the glyph should warn of, or None: "held" (apps wait for the
+    network), "blocked" (an account's resume could not start its apps) or
+    "waiting" (an account waits for its session), in that order, since the
+    first two need the person and the last does not. From the same status
+    file, judged by the same staleness: a stale file is a daemon that is not
+    running, and a hold nobody can release is not shown as one somebody
+    can."""
     try:
         if time.time() - os.stat(STATUS_FILE).st_mtime > _STALE:
-            return False
+            return None
         s = json.load(open(STATUS_FILE))
     except (OSError, ValueError):
-        return False
-    return isinstance(s, dict) and isinstance(s.get("held"), list) \
-        and bool(s.get("held"))
+        return None
+    if not isinstance(s, dict):
+        return None
+    for kind in ("held", "blocked", "waiting"):
+        v = s.get(kind)
+        if isinstance(v, list) and v:
+            return kind
+    return None
 
 
 def _render_test(outdir):
@@ -528,20 +549,32 @@ def _status_test():
             # empty one, none, garbage or a STALE file is not, since a hold
             # nobody is running cannot be released by a click.
             plant(dict(live, held=["google-chrome"]))
-            ck("a-hold-is-read", read_held() is True)
+            ck("a-hold-is-read", read_held() == "held")
             plant(dict(live, held=[]))
-            ck("an-empty-hold-is-not", read_held() is False)
+            ck("an-empty-hold-is-not", read_held() is None)
+            plant(dict(live, waiting=["titan"]))
+            ck("a-wait-is-read", read_held() == "waiting")
+            plant(dict(live, waiting=["titan"], blocked=["titan"]))
+            ck("a-blocked-resume-outranks-a-wait",
+               read_held() == "blocked")
+            plant(dict(live, held=["x"], blocked=["titan"]))
+            ck("a-network-hold-outranks-a-blocked-resume",
+               read_held() == "held")
             plant(live)
-            ck("no-hold-field-is-not", read_held() is False)
+            ck("no-hold-field-is-not", read_held() is None)
             plant(dict(live, held="google-chrome"))
-            ck("a-garbage-hold-is-not", read_held() is False)
+            ck("a-garbage-hold-is-not", read_held() is None)
             plant(dict(live, held=["x"]), age=_STALE + 1)
-            ck("a-stale-hold-is-not", read_held() is False)
+            ck("a-stale-hold-is-not", read_held() is None)
             # AND THE TRIANGLE IS A DIFFERENT PICTURE from every mode's glyph
-            _hp = icon_pixmap("settled", 0.0, (22,), held=True)[0][2]
+            _hp = icon_pixmap("settled", 0.0, (22,), held="held")[0][2]
             ck("the-hold-is-a-different-picture",
                _hp != icon_pixmap("settled", 0.0, (22,))[0][2]
                and _hp != icon_pixmap("place", 0.0, (22,))[0][2])
+            _wp = icon_pixmap("settled", 0.0, (22,), held="waiting")[0][2]
+            ck("a-wait-is-its-own-picture",
+               _wp != _hp and _wp != icon_pixmap("settled", 0.0,
+                                                 (22,))[0][2])
     finally:
         STATUS_FILE = real
     if fails:
@@ -571,12 +604,20 @@ def _run():
     WATCHER_PATH = "/StatusNotifierWatcher"
     ITEM_PATH = "/StatusNotifierItem"
 
-    def _tip(state, sec, transposing=False, held=False):
+    def _tip(state, sec, transposing=False, held=None):
         # The middle-click is invisible otherwise, so the tooltip is the only
         # place it can be discovered.
-        if held and state != "down":
+        if held == "held" and state != "down":
             return ("Window placement: apps are WAITING FOR THE NETWORK, "
                     "click to start them now")
+        if held == "blocked" and state != "down":
+            return ("Window placement: an account's apps COULD NOT START "
+                    "(its session was not ready; `usher doctor` says why), "
+                    "click to ask again")
+        if held == "waiting" and state != "down":
+            return ("Window placement: an account is WAITING FOR ITS "
+                    "SESSION; its apps start, and are placed, once it is "
+                    "ready")
         kick = "; middle-click to transpose"
         if transposing:
             kick = " (just transposed)" + kick
@@ -587,7 +628,7 @@ def _run():
             return f"Window placement: SETTLED, click to kick place{kick}"
         return "usher not running"
 
-    def _sig(state, arc, transposing=False, phase=0, held=False):
+    def _sig(state, arc, transposing=False, phase=0, held=None):
         # Redraw signature: state + a coarse arc bucket, so the depleting ring
         # advances (~24 steps over the window) without a redraw every second.
         # The transpose and its STEP are in it so the walk arrives, moves and

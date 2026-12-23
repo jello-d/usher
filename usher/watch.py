@@ -26,7 +26,7 @@ import time
 # So the one this module reads is reached through the MODULE instead
 # (engine.EXCLUDE_ERRORS). Everything imported by name below is a constant or a
 # function, which a rebind never touches.
-from . import chrome, engine, stacking
+from . import chrome, engine, ready, stacking
 from .engine import (PLACE_CAP, ARM_FILE, CAPTURE_FILE, EXCLUDE_FILE,
                      FORGET_FILE, UNDO_FILE,
                      IDLE_SETTLE,
@@ -210,6 +210,9 @@ FOCUS_BACK_CAP = 30.0
 # tick. Without the facility it is asked again this often too, so a plugin
 # loaded later is found. Each change of answer is logged once.
 STACK_RETRY = 60.0
+# An account's resume that waited at least this long for its session arms
+# place mode when the wait ends (Watcher._source_resumed).
+READY_ARMS_AFTER = 1.0
 STACK_SAFETY = 60.0
 # While a display change is in force the capture loop looks for hwdp's
 # request (and the grid a waiting re-place needs) this often, not once a
@@ -808,6 +811,7 @@ class Watcher:
         happens only after we are watching, so the windows it spawns produce
         map events we catch."""
         self.place_sock = connect()
+        engine.SOURCE_WAIT_HOOK = self._source_resumed
         logline("usher-mgr: starting")
         # THE DAEMON'S STDERR IS DISCARDED by the compositor autostart, so the
         # warning engine prints for a CLI caller reaches nobody here. An
@@ -1000,8 +1004,41 @@ class Watcher:
                 open(LAUNCHED, "w").close()
             except Exception as e:
                 logline(f"launch_missing error: {e}")
-        elif self.mode == "quiet":
+            return
+        if self.mode == "quiet":
             logline("reload: relaunch suppressed")
+        self._resume_orphans()
+
+    def _resume_orphans(self):
+        """Ask again for an account resume a previous worker was waiting on
+        when it died (a reload, a crash). Its waiter in that account ended
+        with its pipe and started nothing, so this cannot start anything
+        twice; without it, that account's apps would never come back."""
+        orph = engine.orphaned_waits()
+        if not orph:
+            return
+        logline(f"resume: asking {', '.join(orph)} again; the worker that "
+                f"was waiting on it is gone")
+        for src in orph:
+            engine.mark_waiting(src, None)
+        try:
+            live = self.place_sock.list_views(filter_mapped_toplevel=True)
+            engine.source_trigger(orph, "resume", views=live)
+        except Exception as e:                             # noqa: BLE001
+            logline(f"resume (again) error: {e}")
+
+    def _source_resumed(self, src, outcome):
+        """How an account's resume wait ended (engine.SOURCE_WAIT_HOOK).
+        READY AFTER A REAL WAIT arms place mode, as a network release does:
+        that account's windows map now, and the place window may have closed
+        while it waited. Ready at once needs nothing: the caller's own place
+        window, if any, is still the right one."""
+        if outcome[0] != ready.READY or outcome[1] < READY_ARMS_AFTER:
+            return
+        with self.lock:
+            self.st["armed_at"] = time.time()
+        logline(f"{src}: its session became ready after {outcome[1]:.0f}s; "
+                f"placing what it starts")
 
     # --- the place/settled clock, and what it publishes -------------------
 
@@ -1060,7 +1097,12 @@ class Watcher:
                      # WHAT IS WAITING FOR THE NETWORK: the owner's app-ids
                      # and each other account by name. Non-empty is the
                      # tray's warning triangle; see engine.hold_for_network.
-                     "held": engine.held_names(engine.load_held())}, f)
+                     "held": engine.held_names(engine.load_held()),
+                     # AND THE ACCOUNTS WHOSE RESUME WAITS for their session
+                     # (usher/ready.py), and those whose last resume could
+                     # not start their apps: each its own warning.
+                     "waiting": engine.waiting_names(),
+                     "blocked": engine.blocked_names()}, f)
             os.replace(tmp, STATUS_FILE)
         except OSError:
             pass
@@ -2765,6 +2807,14 @@ class Watcher:
                 os.remove(engine.RELEASE_FILE)
             except OSError:
                 pass
+        if asked and not held and not self.releasing \
+                and engine.blocked_names():
+            # NOTHING HELD, BUT AN ACCOUNT'S RESUME COULD NOT START: the
+            # same request asks it again (engine.release_blocked).
+            self.releasing = True
+            threading.Thread(target=self._release_blocked_go,
+                             daemon=True).start()
+            return True
         if not held or self.releasing:
             return False        # a request with nothing held is spent
         now = time.time() if now is None else now
@@ -2793,6 +2843,17 @@ class Watcher:
             threading.Thread(target=self._release_go, daemon=True).start()
         else:
             start(self._release_go)
+
+    def _release_blocked_go(self):
+        """The blocked-resume release's own thread."""
+        try:
+            logline(f"release: asking {', '.join(engine.blocked_names())} "
+                    f"again")
+            engine.release_blocked()
+        except Exception as e:                           # noqa: BLE001
+            logline(f"blocked resume release error: {e}")
+        finally:
+            self.releasing = False
 
     def _release_go(self):
         """The release's own thread: start what was held, and say so."""

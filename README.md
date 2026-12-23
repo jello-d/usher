@@ -473,6 +473,30 @@ Two rules that are easy to get backwards, both of them refusals:
   already up, since starting a second copy of everything is worse than
   starting nothing.
 
+**A resume waits until the account's session can serve its apps.** At a
+login the request arrives seconds after that session begins, and an app that
+asks the session something once at startup (the desktop portal's colour
+scheme, say) gets a wrong answer for the rest of its life if it starts first.
+So when the account has `~/.config/usher/session-ready`, its resume starts
+the systemd user target that file names (`usher-session-ready.target` when
+it names none) and waits for that start job on the manager's own events: no
+timer, no polling. The contract is the target's, and the integrator defines
+what it requires:
+
+- **reached**: the account can start apps, and they start;
+- **a start that ends any other way**: it cannot; nothing is started, and
+  why is in that account's journal;
+- **no such unit**: usher says so and starts nothing.
+
+Without the file the wait is not wired and the resume starts at once, as it
+always did, saying so. The request lapses after `USHER_READY_EXPIRY`, and it
+also ends, starting nothing, the moment the session user stops waiting for
+it (the account sees its pipe close), so a resume never fires into a later,
+unrelated login. While it waits the tray shows an hourglass; a resume that
+could not start shows the warning triangle, `usher doctor` says why, and
+`usher release` (or the tray click) asks again. A wait that ends ready arms
+place mode, so the account's windows are placed however long it took.
+
 Both verbs are hidden from the usage text and refused by the `usher` entry
 point, which is what lets a sudoers grant name a fixed command with no
 wildcard: a verb a human types is one that may later grow a flag, and a grant
@@ -644,6 +668,9 @@ with `usher reload`.
 - **`USHER_PLACE_CAP`** (`180`): hard cap on the place window, whatever
   the other two say. A window that mapped while placing is still owed one
   placement when it first becomes identifiable, past the cap or not.
+- **`USHER_READY_EXPIRY`** (`300`): seconds an account's resume stays valid
+  while it waits for that account's session to be ready. A request older
+  than that belongs to a login that is over, so it starts nothing.
 - **`USHER_DOCK_HOLD`** (`20`): seconds that a monitor arriving or leaving
   suppresses capture for, so an undock's collapse is not learned as the new
   truth. Ended early by hwdp's display-change hook.

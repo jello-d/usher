@@ -57,7 +57,7 @@ from .chrome import (CHROME_FLAGS, CHROME_STAGGER, browser_pids,
 # name so a test can stub `toplevels.list_toplevels` and have the engine see
 # it: a name imported here would be a snapshot, which is the stale-copy hazard
 # the package split already records for EXCLUDE_ERRORS and _PLUGINS.
-from . import toplevels
+from . import ready, toplevels
 
 # pywayfire is needed only to talk to the live compositor, and is guarded so the
 # module still imports (and `usher selftest` runs) without it.
@@ -8322,81 +8322,230 @@ def source_trigger(sources, action, run=None, hook=None, windows=None,
                     f"at {path}, and usher has no privilege to act as "
                     "another account")
         return 0
-    n = 0
-    for src in sorted(sources):
-        # ONE SOURCE'S ROWS ONLY, and an empty string rather than None so
-        # the child always gets a CLOSED stdin: a child that reads stdin with
-        # nothing attached would inherit ours and block, and this runs from
-        # the capture loop.
-        _in = "" if views is None else "".join(
-            ln + "\n" for ln in source_pid_lines(views, src))
+    def one(src):
         try:
-            r = (subprocess.run if run is None else run)(
-                [path, src, action], capture_output=True, text=True,
-                timeout=30, input=_in)
+            return _trigger_one(src, action, path, run, views, windows)
         except Exception as e:                                 # noqa: BLE001
             logline(f"source-trigger {action} for {src} failed: {e}")
-            continue
-        if r.returncode != 0:
-            logline(f"source-trigger {action} for {src} refused (rc "
-                    f"{r.returncode}): {(r.stderr or '').strip()[:160]}")
-            continue
-        _announce(f"asked {src} to {action}")
-        # AND RELAY WHAT IT SAID, which is not a nicety: the far side writes
-        # its own watch.log inside a home THIS user cannot read, so dropping
-        # its stdout on success leaves no record here at all of what happened.
-        # "asked titan to resume" with nothing after it is indistinguishable
-        # from a resume that found no roster, refused every app, or launched
-        # something that died, and those are exactly the cases somebody reads
-        # this log to tell apart.
-        #
-        # SAFE TO RELAY, checked rather than assumed: the far side prints
-        # APP-IDS and desktop `Exec=` commands and never a window title, and
-        # both are already in the owner's store. A title would be that
-        # account's content and is redacted at the source.
-        #
-        # THE TWO STREAMS NEED DIFFERENT CAPS, and one cap for both HID HALF
-        # OF A REAL RESUME: the far side prints two lines per app, so a
-        # four-app roster emits eight and a cap of four relayed the first two
-        # apps. Measured on manifold 2026-11-03, where the log read as two
-        # launches while four windows came back, which is the shape that
-        # invites a hunt for a mystery there is none of.
-        #
-        # So stdout is capped at what the far side can legitimately say, which
-        # the ROSTER bounds (two lines per app, and an account runs tens of
-        # apps at most), while stderr stays tight because nothing bounds it: a
-        # traceback or a chatty provider must not turn the log into the
-        # problem. stderr is relayed at all because "worked, with a complaint"
-        # is a case a bare rc hides.
-        _w = parse_source_windows(r.stdout)
-        if _w:
-            # RECORDED WHETHER OR NOT THE CALLER ASKED, because the cache is
-            # what `resolution` reads and the caller's interest in the map is
-            # a separate question from the daemon needing it.
-            set_source_windows(src, _w)
-            if windows is not None:
-                windows[src] = _w
-        _rk = parse_source_rekey(r.stdout)
-        if _rk:
-            # LEFT FOR THE WORKER, which owns the store. Merged rather than
-            # replaced, so a binding reported while the previous one is still
-            # undrained is not lost.
-            _SOURCE_REKEY.setdefault(src, {}).update(_rk)
-        _ow = parse_source_owed(r.stdout) if action == "capture" else 0
-        if _ow:
-            _SOURCE_OWED[src] = _ow
-        for _stream, _txt, _cap in (("", r.stdout, SOURCE_RELAY_LINES),
-                                    ("stderr: ", r.stderr, 4)):
-            _lines = (_txt or "").strip().splitlines()
-            if not _stream:
-                _lines = relay_lines(_lines)
-            for _ln in _lines[:_cap]:
-                logline(f"  {src} {action}: {_stream}{_ln.strip()[:150]}")
-            if len(_lines) > _cap:
-                logline(f"  {src} {action}: {_stream}... and "
-                        f"{len(_lines) - _cap} more line(s)")
-        n += 1
-    return n
+            return 0
+    srcs = sorted(sources)
+    # A RESUME CAN WAIT (usher/ready.py), so each account waits on its own
+    # thread: one account whose session is slow must not hold up another.
+    if action != "resume" or len(srcs) < 2:
+        return sum(one(src) for src in srcs)
+    got = {}
+    ths = [threading.Thread(target=lambda s=s: got.__setitem__(s, one(s)),
+                            daemon=True) for s in srcs]
+    for t in ths:
+        t.start()
+    for t in ths:
+        t.join()
+    return sum(got.values())
+
+
+# AN ACCOUNT'S RESUME AS THE OWNER SEES IT (usher/ready.py). Runtime facts,
+# written by whoever triggered (the daemon or a one-shot verb): who is being
+# waited for now, by which process, and how each account's last resume
+# ended. The tray shows a wait and a resume that could not start; doctor
+# shows both; a restarted daemon asks again for a wait its predecessor
+# was holding.
+# (WAITING_FILE and RESUMED_FILE are with the other runtime files.)
+# The outcomes that mean the account's apps were NOT started and somebody
+# should know: CANCELLED is the owner's own doing and UNWIRED starts anyway.
+RESUME_BLOCKED = (ready.FAILED, ready.ABSENT, ready.EXPIRED,
+                  ready.UNREACHABLE)
+# A wait is shown only past this, so a session that is already ready does
+# not flash the tray for the second the question takes.
+WAIT_SHOWN_AFTER = 2.0
+# The daemon's, set by the Watcher: called (source, outcome) when a resume
+# reports how its wait ended. None in a one-shot verb.
+SOURCE_WAIT_HOOK = None
+_RESUME_LOCK = threading.Lock()
+
+
+def _resume_put(path, src, value):
+    """Set (or with None, drop) one source's row in a resume state file."""
+    with _RESUME_LOCK:
+        d = json_object(path) or {}
+        if value is None:
+            d.pop(src, None)
+        else:
+            d[src] = value
+        if d:
+            write_json(path, json.dumps(d, sort_keys=True))
+        else:
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+
+
+def mark_waiting(src, pid=None):
+    """Record that this process is waiting on `src`'s resume, or with no
+    pid, that it is not."""
+    _resume_put(WAITING_FILE, src, None if pid is None
+                else {"since": time.time(), "pid": pid})
+
+
+def note_resumed(src, outcome):
+    """Record how `src`'s last resume ended: (outcome, seconds, detail)."""
+    _resume_put(RESUMED_FILE, src, {"at": time.time(),
+                                    "outcome": outcome[0],
+                                    "seconds": outcome[1],
+                                    "detail": outcome[2]})
+
+
+def _rows_of(path):
+    d = json_object(path) or {}
+    return {k: v for k, v in d.items()
+            if isinstance(k, str) and isinstance(v, dict)}
+
+
+def load_waiting():
+    """{source: {"since", "pid"}}, shape-checked."""
+    return {k: v for k, v in _rows_of(WAITING_FILE).items()
+            if isinstance(v.get("since"), (int, float))
+            and isinstance(v.get("pid"), int)}
+
+
+def load_resumed():
+    """{source: {"at", "outcome", "seconds", "detail"}}, shape-checked."""
+    return {k: v for k, v in _rows_of(RESUMED_FILE).items()
+            if v.get("outcome") in ready.OUTCOMES}
+
+
+def waiting_names(waiting=None, now=None):
+    """The accounts waited for long enough to show. PURE given its args."""
+    now = time.time() if now is None else now
+    w = load_waiting() if waiting is None else waiting
+    return sorted(k for k, v in w.items()
+                  if now - v["since"] >= WAIT_SHOWN_AFTER)
+
+
+def blocked_names(resumed=None):
+    """The accounts whose last resume could not start their apps."""
+    r = load_resumed() if resumed is None else resumed
+    return sorted(k for k, v in r.items()
+                  if v["outcome"] in RESUME_BLOCKED)
+
+
+def orphaned_waits(waiting=None, now=None, alive=None):
+    """The accounts a DEAD process was waiting on, within the expiry: a
+    daemon that restarted mid-wait asks these again. The account's waiter
+    ended with its pipe, so asking again cannot start anything twice."""
+    now = time.time() if now is None else now
+    w = load_waiting() if waiting is None else waiting
+    alive = alive or (lambda pid: os.path.exists(f"/proc/{pid}"))
+    return sorted(k for k, v in w.items()
+                  if now - v["since"] < ready.EXPIRY
+                  and not alive(v["pid"]))
+
+
+# HOW LONG A TRIGGER MAY TAKE. A capture answers at once; a resume may wait
+# for the account's session (ready.EXPIRY), and is given a margin past it so
+# the account, not this timeout, is what ends the wait.
+SOURCE_TRIGGER_TIMEOUT = 30
+SOURCE_RESUME_MARGIN = 60
+
+
+def _trigger_one(src, action, path, run, views, windows):
+    """Ask one source; 1 if it accepted. source_trigger's body."""
+    # ONE SOURCE'S ROWS ONLY, and an empty string rather than None so
+    # the child always gets a CLOSED stdin: a child that reads stdin with
+    # nothing attached would inherit ours and block, and this runs from
+    # the capture loop.
+    _in = "" if views is None else "".join(
+        ln + "\n" for ln in source_pid_lines(views, src))
+    resume = action == "resume"
+    if resume:
+        mark_waiting(src, os.getpid())
+    try:
+        r = (subprocess.run if run is None else run)(
+            [path, src, action], capture_output=True, text=True,
+            timeout=(ready.EXPIRY + SOURCE_RESUME_MARGIN if resume
+                     else SOURCE_TRIGGER_TIMEOUT), input=_in)
+    finally:
+        if resume:
+            mark_waiting(src, None)
+    _ro = ready.parse_outcome(r.stdout) if resume else None
+    if _ro:
+        note_resumed(src, _ro)
+        # THE DAEMON'S EDGE: a wait that ended ready is when that account's
+        # windows are about to map, so place mode is armed for them.
+        _hook = SOURCE_WAIT_HOOK
+        if _hook is not None:
+            try:
+                _hook(src, _ro)
+            except Exception as e:                             # noqa: BLE001
+                logline(f"resume hook for {src} failed: {e}")
+    if r.returncode != 0:
+        if _ro:
+            logline(f"  {src} {action}: NOT STARTED, its session "
+                    f"{_ro[0]} after {_ro[1]:.0f}s: {_ro[2][:140]}")
+        logline(f"source-trigger {action} for {src} refused (rc "
+                f"{r.returncode}): {(r.stderr or '').strip()[:160]}")
+        return 0
+    _announce(f"asked {src} to {action}")
+    if _ro and _ro[0] != ready.UNWIRED:
+        logline(f"  {src} {action}: its session was ready after "
+                f"{_ro[1]:.1f}s ({_ro[2][:120]})")
+    elif _ro:
+        logline(f"  {src} {action}: no readiness target is configured "
+                f"there, so it started at once")
+    # AND RELAY WHAT IT SAID, which is not a nicety: the far side writes
+    # its own watch.log inside a home THIS user cannot read, so dropping
+    # its stdout on success leaves no record here at all of what happened.
+    # "asked titan to resume" with nothing after it is indistinguishable
+    # from a resume that found no roster, refused every app, or launched
+    # something that died, and those are exactly the cases somebody reads
+    # this log to tell apart.
+    #
+    # SAFE TO RELAY, checked rather than assumed: the far side prints
+    # APP-IDS and desktop `Exec=` commands and never a window title, and
+    # both are already in the owner's store. A title would be that
+    # account's content and is redacted at the source.
+    #
+    # THE TWO STREAMS NEED DIFFERENT CAPS, and one cap for both HID HALF
+    # OF A REAL RESUME: the far side prints two lines per app, so a
+    # four-app roster emits eight and a cap of four relayed the first two
+    # apps. Measured on manifold 2026-11-03, where the log read as two
+    # launches while four windows came back, which is the shape that
+    # invites a hunt for a mystery there is none of.
+    #
+    # So stdout is capped at what the far side can legitimately say, which
+    # the ROSTER bounds (two lines per app, and an account runs tens of
+    # apps at most), while stderr stays tight because nothing bounds it: a
+    # traceback or a chatty provider must not turn the log into the
+    # problem. stderr is relayed at all because "worked, with a complaint"
+    # is a case a bare rc hides.
+    _w = parse_source_windows(r.stdout)
+    if _w:
+        # RECORDED WHETHER OR NOT THE CALLER ASKED, because the cache is
+        # what `resolution` reads and the caller's interest in the map is
+        # a separate question from the daemon needing it.
+        set_source_windows(src, _w)
+        if windows is not None:
+            windows[src] = _w
+    _rk = parse_source_rekey(r.stdout)
+    if _rk:
+        # LEFT FOR THE WORKER, which owns the store. Merged rather than
+        # replaced, so a binding reported while the previous one is still
+        # undrained is not lost.
+        _SOURCE_REKEY.setdefault(src, {}).update(_rk)
+    _ow = parse_source_owed(r.stdout) if action == "capture" else 0
+    if _ow:
+        _SOURCE_OWED[src] = _ow
+    for _stream, _txt, _cap in (("", r.stdout, SOURCE_RELAY_LINES),
+                                ("stderr: ", r.stderr, 4)):
+        _lines = (_txt or "").strip().splitlines()
+        if not _stream:
+            _lines = relay_lines(_lines)
+        for _ln in _lines[:_cap]:
+            logline(f"  {src} {action}: {_stream}{_ln.strip()[:150]}")
+        if len(_lines) > _cap:
+            logline(f"  {src} {action}: {_stream}... and "
+                    f"{len(_lines) - _cap} more line(s)")
+    return 1
 
 
 def relay_lines(lines):
@@ -8411,8 +8560,10 @@ def relay_lines(lines):
     evening (dragonfly 2026-12-11 20:20, 20:57). A pair is two digests and
     says nothing on its own; how many there were is what a reader wants."""
     rk = [ln for ln in lines if ln.split(None, 1)[:1] == [SOURCE_REKEY_WORD]]
+    # THE READINESS LINE is said once, in words, by _trigger_one
     out = [ln for ln in lines
-           if ln.split(None, 1)[:1] != [SOURCE_REKEY_WORD]]
+           if ln.split(None, 1)[:1] != [SOURCE_REKEY_WORD]
+           and ready.parse_outcome(ln) is None]
     if rk:
         out.append(f"{len(rk)} {SOURCE_REKEY_WORD} pair(s)")
     return out
@@ -9141,6 +9292,13 @@ def do_source_resume():
         print(f"usher: this account's roster is empty, so there is nothing "
               f"to start{_as}")
         return EXIT_OK
+    # READ NOW, before any wait: the owner wrote it and closed it.
+    _stdin = _read_stdin()
+    # NOT UNTIL THE SESSION CAN SERVE THEM (usher/ready.py): a login's
+    # resume raced this account's portal backend, and an app that asks the
+    # portal once at startup came up wrong for the whole session.
+    if not session_ready():
+        return EXIT_FAIL
     # LIVENESS IS REQUIRED, NOT OPTIONAL. Without it we cannot tell a cold
     # start from a second trigger, and starting a second copy of everything is
     # worse than starting nothing: this is the only path here that acts.
@@ -9159,7 +9317,7 @@ def do_source_resume():
     # SPECIFIC command, and an app-id can only say "kitty is running". The
     # pids arrive on stdin exactly as they do for a capture; without them
     # `source_views` yields pid -1 and the counting falls back to per app.
-    _pids = parse_source_pids(_read_stdin())
+    _pids = parse_source_pids(_stdin)
     seen = [v for _t, v in source_views(
         rows, {k: p for k, p in _pids.items() if own_pid(p)})]
     want = roster_plan(apps, live)
@@ -9179,6 +9337,42 @@ def do_source_resume():
           + (f", from {len(wins)} remembered window(s)" if wins else "")
           + _as)
     return EXIT_OK if n else EXIT_FAIL
+
+
+SESSION_READY_FILE = config_path("session-ready")
+
+
+def session_ready(bus=None, cancel_fd=None):
+    """Wait until this account's session can start apps (usher/ready.py),
+    and say how it went on the owner's log: one machine line
+    (`ready <outcome> <seconds> <detail>`, which the owner records) and, when
+    it is not ready, why on stderr. True to go ahead.
+
+    UNWIRED (no session-ready file) goes ahead at once, as resumes always
+    did, and says so: the integrator ships the file with the target."""
+    try:
+        target = ready.configured_target(SESSION_READY_FILE)
+    except OSError as e:
+        why = f"cannot read {SESSION_READY_FILE}: {e}"
+        print(ready.outcome_line(ready.UNREACHABLE, 0.0, why))
+        print(f"usher: not starting this account's apps: {why}",
+              file=sys.stderr)
+        return False
+    if target is None:
+        print(ready.outcome_line(ready.UNWIRED, 0.0,
+                                 f"no {SESSION_READY_FILE}: starting at "
+                                 f"once"))
+        return True
+    out, secs, why = ready.wait_ready(
+        target, bus or ready.JeepneyBus(),
+        cancel_fd=(sys.stdout.fileno() if cancel_fd is None
+                   else cancel_fd))
+    print(ready.outcome_line(out, secs, why), flush=True)
+    if out == ready.READY:
+        return True
+    print(f"usher: not starting this account's apps: {why}",
+          file=sys.stderr)
+    return False
 
 
 def launch_missing(snap=None, force=False):
@@ -9510,13 +9704,45 @@ def release_held(launch=None):
     return n
 
 
+def release_blocked():
+    """Ask again each account whose last resume could not start its apps
+    (blocked_names). The number that accepted. A new ask WAITS AGAIN for
+    that account's session: it never starts apps into one that is not
+    ready, which is what the wait exists to prevent."""
+    srcs = blocked_names()
+    if not srcs:
+        return 0
+    try:
+        live = ipc().list_views(filter_mapped_toplevel=True)
+    except Exception as e:                                     # noqa: BLE001
+        logline(f"cannot ask {', '.join(srcs)} again: the live windows "
+                f"could not be read ({e})")
+        return 0
+    return source_trigger(srcs, "resume", views=live)
+
+
 def do_release():
-    """`usher release`: start what is held for the network, now. The daemon
-    does it if one runs, since it also arms place mode for the windows that
-    arrive; with none, it is done here."""
+    """`usher release`: start what is held for the network, now, and ask
+    again any account whose resume could not start (release_blocked). The
+    daemon does it if one runs, since it also arms place mode for the
+    windows that arrive; with none, it is done here."""
     h = load_held()
+    blocked = blocked_names()
+    if h is None and not blocked:
+        print("usher: nothing is held for the network, and no account's "
+              "resume is blocked")
+        return EXIT_OK
     if h is None:
-        print("usher: nothing is held for the network")
+        names = ", ".join(blocked)
+        if watcher_pid():
+            try:
+                write_json(RELEASE_FILE, json.dumps({"when": time.time()}))
+            except OSError as e:
+                die_cannot(f"usher: cannot ask the daemon to release: {e}")
+            print(f"usher: asked the daemon to ask {names} again")
+            return EXIT_OK
+        n = release_blocked()
+        print(f"usher: asked {n} account(s) again ({names})")
         return EXIT_OK
     names = ", ".join(held_names(h))
     if watcher_pid():
@@ -11479,6 +11705,10 @@ DESK_FILE = os.path.join(RUNTIME_DIR, "usher.desk")
 # daemon). Runtime state, so a hold is about this boot and no other.
 HELD_FILE = os.path.join(RUNTIME_DIR, "usher.held")
 RELEASE_FILE = os.path.join(RUNTIME_DIR, "usher.release")
+# AN ACCOUNT'S RESUME: who is being waited for, and how each last ended
+# (see mark_waiting).
+WAITING_FILE = os.path.join(RUNTIME_DIR, "usher.waiting")
+RESUMED_FILE = os.path.join(RUNTIME_DIR, "usher.resumed")
 # AND WHERE FOCUS WAS JUST BEFORE THE LATEST DISPLAY CHANGE, a fact for
 # whoever follows the person across a dock (tackup T14). See focus_before.
 FOCUS_FILE = os.path.join(RUNTIME_DIR, "usher.focus")

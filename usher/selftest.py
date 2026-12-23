@@ -6918,6 +6918,314 @@ def _fake_compositor(path, offer=True, rows=(), stop_after_bind=False):
     return srv, t
 
 
+def _t_session_ready(ck):
+    """An account's resume waits for its session (usher/ready.py): the
+    wait's outcomes on systemd's events, and what the owner does with each.
+    The live half (jeepney against a real user manager) was measured by hand
+    with throwaway units; these are the offline checks."""
+    from . import ready as R
+    # A STUB MANAGER: a target's load and active state, the job its start
+    # gets ("/job/1"), and the jobs that end, in order.
+    class _Bus:
+        def __init__(self, load="loaded", active="inactive", jobs=(),
+                     boom=None):
+            self.load, self.active, self.jobs = load, active, list(jobs)
+            self.boom, self.opened, self.closed = boom, False, False
+
+        def open(self):
+            if self.boom == "open":
+                raise OSError("no bus")
+            self.opened = True
+
+        def load_state(self, unit):
+            if self.boom == "load":
+                raise RuntimeError("went away")
+            return self.load
+
+        def active_state(self, unit):
+            return self.active
+
+        def start(self, unit):
+            if self.boom == "start":
+                raise R.Refused("refused")
+            self.started = unit
+            return "/job/1"
+
+        def wait_job(self, timeout, cancel_fd=None):
+            if not self.jobs:
+                return ("timeout",)
+            return self.jobs.pop(0)
+
+        def close(self):
+            self.closed = True
+    T = "usher-session-ready.target"
+    _clk = iter(range(0, 100000, 1))
+    clock = lambda: float(next(_clk))                      # noqa: E731
+    ck("ready-absent-target-is-absent",
+       R.wait_ready(T, _Bus(load="not-found"), clock=clock)[0] == R.ABSENT)
+    _b = _Bus(active="active")
+    ck("ready-reached-target-is-ready-at-once-and-closes",
+       R.wait_ready(T, _b, clock=clock)[0] == R.READY and _b.closed
+       and not hasattr(_b, "started"))
+    # ONLY ITS OWN START JOB answers: another unit's, or another job of the
+    # same unit (a stop, an earlier start), is not the answer
+    _b = _Bus(jobs=[("job", "x.service", "dependency", "/job/2"),
+                    ("job", T, "canceled", "/job/0"),
+                    ("job", T, "done", "/job/1")])
+    ck("ready-waits-for-its-own-start-job",
+       R.wait_ready(T, _b, clock=clock)[0] == R.READY
+       and _b.started == T)
+    _f = R.wait_ready(T, _Bus(jobs=[("job", T, "dependency", "/job/1")]),
+                      clock=clock)
+    ck("ready-a-failed-start-is-failed-with-its-result",
+       _f[0] == R.FAILED and '"dependency"' in _f[2]
+       and "journal" in _f[2])
+    ck("ready-a-refused-start-is-failed-not-unreachable",
+       R.wait_ready(T, _Bus(boom="start"), clock=clock)[0] == R.FAILED)
+    ck("ready-cancelled-when-the-owner-hangs-up",
+       R.wait_ready(T, _Bus(jobs=[("cancelled", None, None)]),
+                    clock=clock)[0] == R.CANCELLED)
+    ck("ready-expires",
+       R.wait_ready(T, _Bus(jobs=[("timeout",)] * 3), expiry=2,
+                    clock=clock)[0] == R.EXPIRED)
+    ck("ready-unreachable-manager",
+       R.wait_ready(T, _Bus(boom="open"), clock=clock)[0] == R.UNREACHABLE
+       and R.wait_ready(T, _Bus(boom="load"),
+                        clock=clock)[0] == R.UNREACHABLE)
+    # THE LINE that crosses to the owner, both ways; the last one wins
+    ck("ready-outcome-line-round-trips",
+       R.parse_outcome("x\n" + R.outcome_line(R.FAILED, 3.25, "why so")
+                       + "\nready ready 1.0 later\nready bogus 1 x")
+       == (R.READY, 1.0, "later")
+       and R.parse_outcome(R.outcome_line(R.FAILED, 3.25, "why so"))
+       == (R.FAILED, 3.2, "why so")
+       and R.parse_outcome("nothing here") is None)
+    # THE CONFIG: absent is unwired, empty or comments name the default
+    with tempfile.TemporaryDirectory() as d:
+        _p = os.path.join(d, "session-ready")
+        ck("ready-no-config-is-unwired", R.configured_target(_p) is None)
+        open(_p, "w").write("# comment\n\n")
+        ck("ready-empty-config-names-the-default",
+           R.configured_target(_p) == R.DEFAULT_TARGET)
+        open(_p, "w").write("# x\n  other.target  \nthird.target\n")
+        ck("ready-config-first-line-names-it",
+           R.configured_target(_p) == "other.target")
+        try:
+            R.configured_target(d)
+            _ok = False
+        except OSError:
+            _ok = True
+        ck("ready-unreadable-config-is-an-error", _ok)
+    # THE HANG-UP is POLLERR on the pipe's write end
+    _r, _wfd = os.pipe()
+    ck("ready-open-pipe-is-not-cancelled", not R.cancelled(_wfd))
+    os.close(_r)
+    ck("ready-closed-reader-is-cancelled", R.cancelled(_wfd))
+    os.close(_wfd)
+    ck("ready-bus-address-from-env-or-spec",
+       R.session_bus_address({"DBUS_SESSION_BUS_ADDRESS": "unix:path=/x"})
+       == "unix:path=/x"
+       and R.session_bus_address({"XDG_RUNTIME_DIR": "/run/user/7"})
+       == "unix:path=/run/user/7/bus")
+    _ready_account_cells(ck, R, _Bus)
+    _ready_owner_cells(ck, R)
+
+
+def _ready_account_cells(ck, R, _Bus):
+    """The account's side: session_ready and the resume it gates."""
+    _rf = engine.SESSION_READY_FILE
+    try:
+        with tempfile.TemporaryDirectory() as d:
+            engine.SESSION_READY_FILE = os.path.join(d, "session-ready")
+            _o = _capture_out(lambda: ck(
+                "ready-unwired-goes-ahead", engine.session_ready() is True))
+            ck("ready-unwired-says-so",
+               R.parse_outcome(_o)[0] == R.UNWIRED)
+            open(engine.SESSION_READY_FILE, "w").write("")
+            _o = _capture_out(lambda: ck(
+                "ready-wired-and-reached-goes-ahead",
+                engine.session_ready(bus=_Bus(active="active"),
+                                     cancel_fd=-1) is True))
+            ck("ready-wired-reports-ready",
+               R.parse_outcome(_o)[0] == R.READY)
+            _e = io.StringIO()
+            with contextlib.redirect_stderr(_e):
+                _o = _capture_out(lambda: ck(
+                    "ready-wired-and-failed-does-not",
+                    engine.session_ready(
+                        bus=_Bus(jobs=[("job", R.DEFAULT_TARGET,
+                                        "dependency", "/job/1")]),
+                        cancel_fd=-1) is False))
+            ck("ready-failed-says-why-on-both-streams",
+               R.parse_outcome(_o)[0] == R.FAILED
+               and "not starting this account's apps" in _e.getvalue())
+            # AND THE RESUME IT GATES starts nothing when it is not ready
+            _sr, _spawned = engine.session_ready, []
+            _rl = engine.roster_launch
+            engine.session_ready = lambda **k: False
+            engine.roster_launch = lambda *a, **k: _spawned.append(a) or 1
+            _st = engine.STATE
+            try:
+                engine.STATE = d
+                engine.save_roster(["slack"])
+                _e = io.StringIO()
+                with contextlib.redirect_stderr(_e):
+                    _rc = engine.do_source_resume()
+                ck("ready-a-resume-not-ready-starts-nothing",
+                   _rc == engine.EXIT_FAIL and not _spawned)
+            finally:
+                engine.session_ready, engine.roster_launch = _sr, _rl
+                engine.STATE = _st
+    finally:
+        engine.SESSION_READY_FILE = _rf
+
+
+def _ready_owner_cells(ck, R):
+    """The owner's side: the trigger records the wait and its outcome."""
+    import threading as _th
+
+    class _Res:
+        def __init__(self, rc, out):
+            self.returncode, self.stdout, self.stderr = rc, out, ""
+    _logs, _hooked, _seen = [], [], {}
+    _rl, _rh = engine.logline, engine.SOURCE_WAIT_HOOK
+    engine.logline = _logs.append
+    engine.SOURCE_WAIT_HOOK = lambda s, o: _hooked.append((s, o))
+
+    def run_ok(argv, **k):
+        _seen["timeout"] = k.get("timeout")
+        _seen["waiting"] = dict(engine.load_waiting())
+        return _Res(0, "ready ready 12.0 usher-session-ready.target was "
+                       "reached\nusher: made 1 launch(es)\n")
+    try:
+        with tempfile.NamedTemporaryFile("w", delete=False) as h:
+            h.write("#!/bin/sh\n")
+        os.chmod(h.name, 0o755)
+        _nn = []
+        _capture_out(lambda: _nn.append(engine.source_trigger(
+            ["titan"], "resume", run=run_ok, hook=h.name)))
+        _n = _nn[0]
+        ck("ready-trigger-waits-past-the-expiry",
+           _n == 1 and _seen["timeout"] == R.EXPIRY
+           + engine.SOURCE_RESUME_MARGIN)
+        ck("ready-trigger-marks-the-wait-while-it-runs",
+           _seen["waiting"].get("titan", {}).get("pid") == os.getpid()
+           and engine.load_waiting() == {})
+        ck("ready-trigger-records-the-outcome-and-calls-the-hook",
+           engine.load_resumed()["titan"]["outcome"] == R.READY
+           and _hooked == [("titan", (R.READY, 12.0,
+                                      "usher-session-ready.target was "
+                                      "reached"))])
+        ck("ready-trigger-says-it-in-words-not-the-machine-line",
+           any("session was ready after 12.0s" in m for m in _logs)
+           and not any("ready ready" in m for m in _logs))
+        engine.source_trigger(
+            ["titan"], "resume", hook=h.name,
+            run=lambda argv, **k: _Res(1, "ready failed 3.0 it broke\n"))
+        ck("ready-a-refused-resume-is-blocked-and-said",
+           engine.blocked_names() == ["titan"]
+           and any("NOT STARTED" in m and "it broke" in m for m in _logs))
+        _seen.clear()
+        _capture_out(lambda: engine.source_trigger(
+            ["titan"], "capture", hook=h.name,
+            run=lambda argv, **k: _seen.update(
+                t=k.get("timeout")) or _Res(0, "")))
+        ck("ready-a-capture-keeps-its-short-timeout",
+           _seen["t"] == engine.SOURCE_TRIGGER_TIMEOUT
+           and engine.blocked_names() == ["titan"])
+        # EACH ACCOUNT ON ITS OWN THREAD: a waits for b to have run, which
+        # deadlocks (and times out) if they run one after the other
+        _bdone = _th.Event()
+
+        def run_two(argv, **k):
+            if argv[1] == "a":
+                _bdone.wait(5)
+                return _Res(0, "ready ready %.1f t\n"
+                            % (9.0 if _bdone.is_set() else -1.0))
+            _bdone.set()
+            return _Res(0, "ready ready 0.0 t\n")
+        _capture_out(lambda: engine.source_trigger(
+            ["a", "b"], "resume", run=run_two, hook=h.name))
+        ck("ready-accounts-wait-on-their-own-threads",
+           engine.load_resumed().get("a", {}).get("seconds") == 9.0)
+        os.remove(h.name)
+    finally:
+        engine.logline, engine.SOURCE_WAIT_HOOK = _rl, _rh
+    # WHAT THE TRAY AND A RESTART READ
+    _w = {"x": {"since": 100.0, "pid": 1}, "y": {"since": 99.0, "pid": 2}}
+    ck("ready-a-wait-shows-only-after-a-moment",
+       engine.waiting_names(_w, now=101.5) == ["y"])
+    ck("ready-orphans-are-dead-waiters-within-the-expiry",
+       engine.orphaned_waits(_w, now=150.0, alive=lambda p: p == 1)
+       == ["y"]
+       and engine.orphaned_waits(_w, now=99.0 + R.EXPIRY + 0.5,
+                                 alive=lambda p: False) == ["x"])
+    ck("ready-cancelled-and-unwired-are-not-blocked",
+       engine.blocked_names({"a": {"outcome": R.CANCELLED},
+                             "b": {"outcome": R.UNWIRED},
+                             "c": {"outcome": R.EXPIRED}}) == ["c"])
+    # RELEASE asks a blocked account again
+    _st, _ip = engine.source_trigger, engine.ipc
+    _asked = []
+    engine.source_trigger = lambda s, a, **k: _asked.append((s, a)) or 1
+
+    class _IP:
+        def list_views(self, **k):
+            return []
+    engine.ipc = lambda: _IP()
+    try:
+        ck("ready-release-asks-the-blocked-again",
+           engine.release_blocked() == 1
+           and _asked == [(["titan"], "resume")])
+    finally:
+        engine.source_trigger, engine.ipc = _st, _ip
+    # DOCTOR says a wait, and a blocked resume twice (what, and what next)
+    from . import doctor as _dr
+    _rep = _dr.resume_report(
+        {"a": {"since": 90.0, "pid": 1}},
+        {"b": {"at": 0.0, "outcome": R.EXPIRED, "seconds": 300.0,
+               "detail": "t was not reached"},
+         "c": {"at": 0.0, "outcome": R.READY, "seconds": 2.0,
+               "detail": "t was reached"}}, now=100.0)
+    ck("ready-doctor-reports-waits-and-outcomes",
+       [lv for lv, _m in _rep] == ["OK", "WARN", "WARN", "OK"]
+       and "waiting 10s" in _rep[0][1] and "NOT started" in _rep[2][1])
+    _ready_watcher_cells(ck, R)
+
+
+def _ready_watcher_cells(ck, R):
+    """The daemon's edge: a real wait arms place mode; a dead worker's wait
+    is asked again."""
+    from . import watch as _wm
+    from .watch import Watcher
+    w = Watcher(launch=False)
+    w.st["armed_at"] = 0.0
+    w._source_resumed("titan", (R.READY, 0.2, "x"))
+    w._source_resumed("titan", (R.FAILED, 30.0, "x"))
+    ck("ready-no-arm-for-an-instant-or-failed-wait", w.st["armed_at"] == 0.0)
+    w._source_resumed("titan", (R.READY, 30.0, "x"))
+    ck("ready-a-real-wait-arms-place-mode", w.st["armed_at"] > 0.0)
+    _st, _asked = engine.source_trigger, []
+    engine.source_trigger = lambda s, a, **k: _asked.append((s, a)) or 1
+
+    class _PS:
+        def list_views(self, **k):
+            return []
+    _ps, w.place_sock = w.place_sock, _PS()
+    try:
+        engine.mark_waiting("gone", 2 ** 22 + 12345)
+        w._resume_orphans()
+        ck("ready-a-dead-workers-wait-is-asked-again",
+           _asked == [(["gone"], "resume")]
+           and "gone" not in engine.load_waiting())
+    finally:
+        engine.source_trigger, w.place_sock = _st, _ps
+        engine.mark_waiting("gone", None)
+    ck("ready-the-daemon-sets-the-hook",
+       "SOURCE_WAIT_HOOK = self._source_resumed"
+       in inspect.getsource(_wm.Watcher.run))
+
+
 def _t_network_hold(ck):
     """The network hold: an app whose desktop entry says it needs the
     network waits for NetworkManager's verdict, is carried through every
@@ -8163,7 +8471,8 @@ def _t_roster(ck):
             # starting nothing, and this is the only path here that acts.
             toplevels.list_toplevels = lambda *a, **k: ([], "cannot look")
             buf = io.StringIO()
-            with contextlib.redirect_stderr(buf):
+            with contextlib.redirect_stderr(buf), \
+                    contextlib.redirect_stdout(io.StringIO()):
                 rc = engine.do_source_resume()
             ck("resume-refuses-rather-than-start-blind",
                rc == engine.EXIT_CANNOT and not spawned
@@ -19785,6 +20094,15 @@ def selftest():
     engine.HELD_FILE = os.path.join(_scratch_root, "usher.held")
     engine.RELEASE_FILE = os.path.join(_scratch_root, "usher.release")
     engine.connectivity = lambda run=None: 4
+    # AND AN ACCOUNT'S RESUME: its readiness config (absent here, so a
+    # fixture's resume is unwired unless the area wires it), the waiting and
+    # outcome files, and the daemon's hook.
+    _real_rs = (engine.SESSION_READY_FILE, engine.WAITING_FILE,
+                engine.RESUMED_FILE, engine.SOURCE_WAIT_HOOK)
+    engine.SESSION_READY_FILE = os.path.join(_scratch_root, "session-ready")
+    engine.WAITING_FILE = os.path.join(_scratch_root, "usher.waiting")
+    engine.RESUMED_FILE = os.path.join(_scratch_root, "usher.resumed")
+    engine.SOURCE_WAIT_HOOK = None
     try:
         for area in (_t_registry, _t_resolution, _t_lock,
                      _t_toplevels, _t_roster,
@@ -19794,6 +20112,7 @@ def selftest():
                      _t_size_slots,
                      _t_terminals, _t_cli_split,
                      _t_launch_source, _t_network_hold,
+                     _t_session_ready,
                      _t_relaunch, _t_chrome, _t_chrome_sizes, _t_learn,
                      _t_geometry, _t_placement, _t_snapshots, _t_undo,
                      _t_profiles,
@@ -19828,6 +20147,8 @@ def selftest():
         engine._SOURCES_ADOPTED = False
         (engine.HELD_FILE, engine.RELEASE_FILE, engine.connectivity,
          engine.NEEDS_NETWORK_FILE) = _real_held
+        (engine.SESSION_READY_FILE, engine.WAITING_FILE,
+         engine.RESUMED_FILE, engine.SOURCE_WAIT_HOOK) = _real_rs
         shutil.rmtree(_scratch_root, ignore_errors=True)
     # NAMED, so a leak is a check rather than something a reader has to
     # notice. It runs after every area, because any of them could be the one.

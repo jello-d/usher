@@ -75,7 +75,8 @@ VERBS = {
     "settle":          ("both", "settle now: leave new windows alone"),
     "toggle":          ("both", "flip place/settled (the tray click)"),
     "transpose":       ("both", "sweep open windows onto where they now go"),
-    "release":         ("both", "start what waits for the network, now"),
+    "release":         ("both", "start what waits for the network; ask a "
+                                "blocked account again"),
     "exclude":         ("both", "show the never-place rules as loaded"),
     "include":         ("both", "show the anchor rules as loaded"),
     "plugins":         ("both", "list loaded plugins"),
@@ -727,6 +728,15 @@ def _dispatch(verb, args):
         if _held:
             print("held for the network: " + ", ".join(map(str, _held))
                   + "   (`usher release` starts them now)")
+        _wait = s.get("waiting") or []
+        if _wait:
+            print("waiting for its session: " + ", ".join(map(str, _wait))
+                  + "   (that account starts its apps once it is ready)")
+        _blk = s.get("blocked") or []
+        if _blk:
+            print("resume could not start: " + ", ".join(map(str, _blk))
+                  + "   (`usher doctor` says why; `usher release` asks"
+                  " again)")
 
 
 def arm_plan(act, running, mode):
@@ -768,10 +778,13 @@ def _do_arm(act):
     """Placement-mode controls (tray + CLI). Both ends drive the ONE armed_at
     seam the watcher adopts from ARM_FILE: place arms NOW (place for
     START_FLOOR) and settle arms in the PAST (settled at once, past the CAP)."""
-    # THE TRAY CLICK DURING A NETWORK HOLD MEANS "START THEM NOW". The
-    # triangle replaces the mode in the icon, so a click on it is a click on
-    # the hold, and a release arms place mode itself.
-    if act == "toggle" and engine.load_held() is not None:
+    # THE TRAY CLICK DURING A NETWORK HOLD MEANS "START THEM NOW", and on
+    # an account's blocked resume "ask it again". The triangle replaces the
+    # mode in the icon, so a click on it is a click on the hold, and a
+    # release arms place mode itself. A WAIT (the hourglass) needs nobody,
+    # so a click then is the ordinary toggle.
+    if act == "toggle" and (engine.load_held() is not None
+                            or engine.blocked_names()):
         return engine.do_release()
     act, msg = arm_plan(act, engine.watcher_pid(), _live_mode())
     if act == "none":
