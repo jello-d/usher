@@ -38,7 +38,7 @@ from .engine import (PLACE_CAP, ARM_FILE, CAPTURE_FILE, EXCLUDE_FILE,
                      apply_invert, connect, do_capture, identity, is_anchored,
                      is_desync_error,
                      entry_output, is_transient, kb_for_profile, kkey,
-                     launch_missing, learn, live_holder,
+                     learn, live_holder,
                      load_knowledge, logline, persist, place, placement_landed,
                      plugins_sig,
                      reload_anchor, reload_exclude, reload_plugins,
@@ -1000,7 +1000,10 @@ class Watcher:
         that is the only place the suppression can actually take effect."""
         if self.launch and self.mode != "quiet":
             try:
-                launch_missing(self.saved)
+                # GATED ON THIS SESSION BEING READY (engine.own_login_launch),
+                # on this thread only: placement, capture and the event loop
+                # run on without it.
+                engine.own_login_launch(self.saved)
                 open(LAUNCHED, "w").close()
             except Exception as e:
                 logline(f"launch_missing error: {e}")
@@ -1015,6 +1018,12 @@ class Watcher:
         with its pipe and started nothing, so this cannot start anything
         twice; without it, that account's apps would never come back."""
         orph = engine.orphaned_waits()
+        if engine.OWN_KEY in orph:
+            # OUR OWN WAIT is not asked of anyone: a worker that died in it
+            # never dropped LAUNCHED, so its successor's login relaunch (and
+            # its wait) runs again by itself.
+            engine.mark_waiting(engine.OWN_KEY, None)
+            orph = [s for s in orph if s != engine.OWN_KEY]
         if not orph:
             return
         logline(f"resume: asking {', '.join(orph)} again; the worker that "
@@ -2856,7 +2865,8 @@ class Watcher:
         try:
             logline(f"release: asking "
                     f"{', '.join(engine.attention_names())} again")
-            engine.release_blocked()
+            engine.release_blocked(own=lambda: engine.own_login_launch(
+                self.saved, sources=False))
         except Exception as e:                           # noqa: BLE001
             logline(f"blocked resume release error: {e}")
         finally:

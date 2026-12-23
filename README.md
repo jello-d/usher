@@ -510,6 +510,12 @@ click) asks again, which clears it once the session is ready. A wait that
 ends in a launch arms place mode, so the account's windows are placed
 however long it took.
 
+**The session user's own login relaunch waits the same way**, on its own
+`~/.config/usher/session-ready`, with the same outcomes, healing and tray
+states (named "this account"). Only the relaunch waits: placement, capture
+and the event loop run on, and another account's resume is asked at once,
+since it has its own wait. `usher launch`, typed by hand, does not wait.
+
 Both verbs are hidden from the usage text and refused by the `usher` entry
 point, which is what lets a sudoers grant name a fixed command with no
 wildcard: a verb a human types is one that may later grow a flag, and a grant

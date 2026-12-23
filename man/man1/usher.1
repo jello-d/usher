@@ -619,6 +619,14 @@ asks again on
 .BR "usher release" ,
 and arms place mode when a wait ends in a launch.
 .IP
+The session user's own login relaunch waits the same way, on its own
+.IR ~/.config/usher/session-ready ,
+with the same outcomes, healing and tray states (named "this account").
+Only the relaunch waits; placement, capture and the event loop run on, and
+another account's resume is asked at once.
+.B usher launch
+does not wait.
+.IP
 Both verbs are internal: they are hidden from the usage text and refused by
 the
 .B usher

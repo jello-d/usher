@@ -9592,26 +9592,94 @@ def session_ready(bus=None, cancel_fd=None):
     UNWIRED (no session-ready file) goes ahead at once, as resumes always
     did, and says so: the integrator ships the file with the target. An
     UNREADABLE file is wiring that is broken: the apps start, loudly."""
-    try:
-        target = _session_target()
-    except OSError as e:
-        res = (ready.UNREACHABLE, 0.0,
-               f"cannot read {SESSION_READY_FILE}: {e}")
-    else:
-        if target is None:
-            res = (ready.UNWIRED, 0.0,
-                   f"no {SESSION_READY_FILE}: starting at once")
-        else:
-            res = ready.wait_ready(
-                target, bus or ready.JeepneyBus(),
-                cancel_fd=(_stdout_fd() if cancel_fd is None
-                           else cancel_fd))
+    res = session_outcome(bus, (_stdout_fd() if cancel_fd is None
+                                else cancel_fd))
     print(ready.outcome_line(*res), flush=True)
     if res[0] in ready.LOUD:
         what = ("STARTING THIS ACCOUNT'S APPS ANYWAY"
                 if res[0] in ready.LAUNCH else "not starting its apps")
         print(f"usher: {what}: {res[2]}", file=sys.stderr)
     return res
+
+
+def session_outcome(bus=None, cancel_fd=None):
+    """(outcome, seconds, detail) of waiting for THIS account's session to
+    be ready, per SESSION_READY_FILE. Says nothing; the callers do (the
+    account's resume to its owner, the daemon to its log)."""
+    try:
+        target = _session_target()
+    except OSError as e:
+        return (ready.UNREACHABLE, 0.0,
+                f"cannot read {SESSION_READY_FILE}: {e}")
+    if target is None:
+        return (ready.UNWIRED, 0.0,
+                f"no {SESSION_READY_FILE}: starting at once")
+    return ready.wait_ready(target, bus or ready.JeepneyBus(),
+                            cancel_fd=cancel_fd)
+
+
+# THE OWNER'S OWN ROW in the resume state files (usher.waiting,
+# usher.resumed), beside the other accounts'. Not a source name: it has a
+# space, so it can never be asked through the source-trigger hook.
+OWN_KEY = "this account"
+
+
+def own_login_launch(snap, bus=None, sources=True):
+    """The login relaunch, gated on this account's session (the same file,
+    target and outcome table as another account's resume). Returns how
+    many it launched.
+
+    ANOTHER ACCOUNT IS ASKED AT ONCE, on its own thread: it has its own
+    wait, and must not queue behind ours. The network hold is applied ONCE,
+    here, and both halves are given what it left. `sources=False` (a
+    release asking our own login again) leaves the other accounts alone."""
+    saved = hold_for_network(((snap or {}).get("windows", [])))
+    pre = dict(snap or {}, windows=saved)
+    if sources:
+        threading.Thread(target=lambda: launch_missing(pre, force=True,
+                                                       own=False),
+                         daemon=True).start()
+    mark_waiting(OWN_KEY, os.getpid())
+    try:
+        res = session_outcome(bus)
+    finally:
+        mark_waiting(OWN_KEY, None)
+    _own_said(res)
+    if res[0] not in ready.LAUNCH:
+        return 0
+    started = []
+    n = launch_missing(pre, force=True, sources=False, started=started)
+    if res[0] in ready.HEALS and started:
+        h = ready.wait_healed(_session_target(), bus or ready.JeepneyBus())
+        source_healed(OWN_KEY, (h[0], h[1], started))
+    return n
+
+
+def _own_said(res):
+    """Record and log how this account's own wait ended."""
+    if res[0] == ready.UNWIRED:
+        _resume_put(RESUMED_FILE, OWN_KEY, None)
+        logline("login: no readiness target is configured here, so the "
+                "relaunch starts at once")
+    else:
+        note_resumed(OWN_KEY, res)
+        if res[0] == ready.READY:
+            logline(f"login: this session was ready after {res[1]:.1f}s "
+                    f"({res[2][:120]})")
+        elif res[0] in ready.LAUNCH:
+            logline(f"login: STARTING ANYWAY WITHOUT A READY SESSION "
+                    f"({res[0]} after {res[1]:.0f}s: {res[2][:110]}); "
+                    f"watching for it to become ready")
+        else:
+            logline(f"login: NOT STARTING this account's apps, its session "
+                    f"{res[0]} after {res[1]:.0f}s: {res[2][:120]}; "
+                    f"`usher release` asks again")
+    _hook = SOURCE_WAIT_HOOK
+    if _hook is not None:
+        try:
+            _hook(OWN_KEY, res)
+        except Exception as e:                                 # noqa: BLE001
+            logline(f"resume hook for {OWN_KEY} failed: {e}")
 
 
 RESUME_LOCK_NAME = "usher-resume.lock"
@@ -9635,7 +9703,8 @@ def resume_lock(path=None):
         os.close(fd)
 
 
-def launch_missing(snap=None, force=False):
+def launch_missing(snap=None, force=False, own=True, sources=True,
+                   started=None):
     """Ask every plugin to respawn any of its saved-but-absent windows. Takes
     the last snapshot + the live views ONCE and hands both to each plugin's
     relaunch_missing; sums the counts. Chrome self-restores (its plugin returns
@@ -9649,7 +9718,10 @@ def launch_missing(snap=None, force=False):
     working, where nothing else is running to clobber it.
 
     `force` skips the network hold, which is how a release replays what it
-    held: see hold_for_network."""
+    held: see hold_for_network. `own` and `sources` choose the halves (this
+    account's apps, the other accounts' resumes), so own_login_launch can
+    run them apart; `started`, when given, is filled with the app-ids ours
+    started."""
     saved = ((snap if snap is not None else load_snapshot()) or {}).get(
         "windows", [])
     if not force:
@@ -9680,10 +9752,13 @@ def launch_missing(snap=None, force=False):
                 f"({e}), so NOTHING of ours is started: with no way to tell "
                 "what is already up, every saved app would look missing")
     n = 0
-    if blind is None:
+    if blind is None and own:
         for p in plugins():
             try:
-                n += launched_count(p.relaunch_missing(saved, live))
+                _r = p.relaunch_missing(saved, live)
+                n += launched_count(_r)
+                if started is not None:
+                    started.extend(launched_apps(_r) or [])
             except Exception as e:
                 logline(f"relaunch ({getattr(p, 'name', '?')}) error: {e}")
         # THEN THE DEFAULT, for everything no plugin claimed. Last, so a
@@ -9695,9 +9770,14 @@ def launch_missing(snap=None, force=False):
             # recorded command per window. Passing the roster's policy would
             # have the default spawn a BARE kitty at $HOME for a saved
             # terminal whose cwd is unreadable, where today it spawns nothing.
-            n += launched_count(desktop_relaunch_missing(saved, live))
+            _r = desktop_relaunch_missing(saved, live)
+            n += launched_count(_r)
+            if started is not None:
+                started.extend(launched_apps(_r) or [])
         except Exception as e:
             logline(f"relaunch (desktop default) error: {e}")
+    if not sources:
+        return n
     # AND ANOTHER ACCOUNT IS ASKED TO START ITS OWN. Last, because it is the
     # only one that leaves this process: everything above has already decided
     # about the owner's own windows.
@@ -9964,13 +10044,23 @@ def release_held(launch=None):
     return n
 
 
-def release_blocked():
+def release_blocked(own=None):
     """Ask again each account whose last resume went wrong
     (attention_names). The number that accepted. A new ask WAITS AGAIN for
     that account's session, and a session ready by now reports READY,
     which clears the warning; what is already running is not started
     twice."""
     srcs = attention_names()
+    if OWN_KEY in srcs:
+        # THIS ACCOUNT'S OWN LOGIN: only the daemon holds the snapshot taken
+        # before the session's windows were captured over it, so only it
+        # can ask again (`own`); a one-shot verb says so.
+        srcs = [s for s in srcs if s != OWN_KEY]
+        if own is not None:
+            own()
+        else:
+            logline("cannot ask this account's own login again without the "
+                    "daemon, which holds the layout it would start")
     if not srcs:
         return 0
     try:

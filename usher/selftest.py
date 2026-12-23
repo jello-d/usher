@@ -6918,6 +6918,156 @@ def _fake_compositor(path, offer=True, rows=(), stop_after_bind=False):
     return srv, t
 
 
+def _t_own_login_wait(ck):
+    """The owner's login relaunch waits for its own session (the same file,
+    target and outcome table as another account's), while the other
+    accounts are asked at once, and the network hold is applied once."""
+    import threading as _th
+    from . import ready as R
+    real = (engine.session_outcome, engine.launch_missing, R.wait_healed,
+            engine.hold_for_network, engine.logline, engine.SOURCE_WAIT_HOOK,
+            engine._session_target)
+    _calls, _logs, _hooked, _holds = [], [], [], []
+    _asked = _th.Event()
+
+    def lm(snap, force=False, own=True, sources=True, started=None):
+        _calls.append((own, sources, force, len(snap["windows"])))
+        if not own:
+            _asked.set()
+        if started is not None:
+            started.extend(["slack"])
+        return 1
+    snap = {"windows": [{"app_id": "slack"}, {"app_id": "chrome"}]}
+
+    def run(outcome, **k):
+        del _calls[:], _logs[:], _hooked[:], _holds[:]
+        _asked.clear()
+        engine.session_outcome = lambda *a: (
+            (outcome, 9.0, "why") if _asked.wait(5) else
+            (outcome, -1.0, "sources were not asked first"))
+        return engine.own_login_launch(snap, **k)
+    try:
+        engine.launch_missing = lm
+        engine.hold_for_network = lambda w: _holds.append(1) or w[:1]
+        engine.logline = _logs.append
+        engine.SOURCE_WAIT_HOOK = lambda s, o: _hooked.append((s, o))
+        engine._session_target = lambda: R.DEFAULT_TARGET
+        R.wait_healed = lambda *a, **k: (R.READY, 4.0, "reached")
+        _n = run(R.READY)
+        ck("own-ready-asks-the-others-first-then-launches-ours",
+           _n == 1 and (False, True, True, 1) in _calls
+           and (True, False, True, 1) in _calls
+           and _hooked == [(engine.OWN_KEY, (R.READY, 9.0, "why"))]
+           and engine.load_resumed()[engine.OWN_KEY]["outcome"] == R.READY)
+        ck("own-the-network-hold-is-applied-once", _holds == [1])
+        _n = run(R.EXPIRED)
+        ck("own-expired-launches-none-of-ours-and-is-blocked",
+           _n == 0 and _calls == [(False, True, True, 1)]
+           and engine.OWN_KEY in engine.blocked_names()
+           and any("NOT STARTING" in m for m in _logs))
+        run(R.FAILED)
+        _r = engine.load_resumed()[engine.OWN_KEY]
+        ck("own-failed-launches-loudly-then-heals-and-names-them",
+           (True, False, True, 1) in _calls
+           and _r.get("healed") == R.READY and _r.get("early") == ["slack"]
+           and engine.OWN_KEY in engine.early_names()
+           and any("STARTING ANYWAY" in m for m in _logs))
+        run(R.UNWIRED)
+        ck("own-unwired-launches-and-keeps-no-row",
+           (True, False, True, 1) in _calls
+           and engine.OWN_KEY not in engine.load_resumed())
+        _asked.set()
+        engine.session_outcome = lambda *a: (R.READY, 0.0, "x")
+        del _calls[:]
+        engine.own_login_launch(snap, sources=False)
+        ck("own-a-release-leaves-the-other-accounts-alone",
+           _calls == [(True, False, True, 1)])
+    finally:
+        (engine.session_outcome, engine.launch_missing, R.wait_healed,
+         engine.hold_for_network, engine.logline, engine.SOURCE_WAIT_HOOK,
+         engine._session_target) = real
+        engine._resume_put(engine.RESUMED_FILE, engine.OWN_KEY, None)
+    _own_release_cells(ck, R)
+
+
+def _own_release_cells(ck, R):
+    """A release asks our own login again only through the daemon; a dead
+    worker's own wait is not asked of anyone."""
+    from . import watch as _wm
+    _st, _asked, _own = engine.source_trigger, [], []
+    engine.source_trigger = lambda s, a, **k: _asked.append((s, a)) or 1
+
+    class _IP:
+        def list_views(self, **k):
+            return []
+    _ip, engine.ipc = engine.ipc, lambda: _IP()
+    _rl, engine.logline = engine.logline, (lambda m: None)
+    try:
+        engine.note_resumed(engine.OWN_KEY, (R.EXPIRED, 300.0, "x"))
+        engine.note_resumed("titan", (R.EXPIRED, 300.0, "x"))
+        engine.release_blocked(own=lambda: _own.append(1))
+        ck("own-release-asks-ours-through-the-daemon-others-by-hook",
+           _own == [1] and _asked == [(["titan"], "resume")])
+        del _asked[:]
+        engine.release_blocked()
+        ck("own-release-without-the-daemon-asks-only-the-others",
+           _asked == [(["titan"], "resume")])
+        engine.mark_waiting(engine.OWN_KEY, 2 ** 22 + 12345)
+        del _asked[:]
+        w = _wm.Watcher(launch=False)
+        w.place_sock = _IP()
+        w._resume_orphans()
+        ck("own-a-dead-workers-own-wait-is-not-asked-of-anyone",
+           _asked == [] and engine.OWN_KEY not in engine.load_waiting())
+    finally:
+        engine.source_trigger, engine.ipc, engine.logline = _st, _ip, _rl
+        engine._resume_put(engine.RESUMED_FILE, engine.OWN_KEY, None)
+        engine._resume_put(engine.RESUMED_FILE, "titan", None)
+        engine.mark_waiting(engine.OWN_KEY, None)
+    ck("own-the-login-launch-is-the-gated-one",
+       "engine.own_login_launch(self.saved)"
+       in inspect.getsource(_wm.Watcher._init_launch))
+    ck("own-the-daemons-release-leaves-the-other-accounts-alone",
+       "sources=False" in inspect.getsource(_wm.Watcher._release_blocked_go))
+    _own_halves_cells(ck)
+
+
+def _own_halves_cells(ck):
+    """launch_missing's halves, on the real function: `own` asks the
+    plugins and the default, `sources` the other accounts."""
+    class _P:
+        name = "p"
+
+        def relaunch_missing(self, saved, live):
+            _did.append("plugin")
+            return ["kitty"]
+
+    class _IP:
+        def list_views(self, **k):
+            return []
+    _did = []
+    real = (engine.plugins, engine.desktop_relaunch_missing, engine.ipc,
+            engine.source_trigger, engine.source_trigger_plan)
+    try:
+        engine.plugins = lambda: [_P()]
+        engine.desktop_relaunch_missing = lambda s, l: (
+            _did.append("default") or ["slack"])
+        engine.ipc = lambda: _IP()
+        engine.source_trigger = lambda *a, **k: _did.append("sources") or 0
+        engine.source_trigger_plan = lambda saved: ["titan"]
+        _st = []
+        engine.launch_missing({"windows": []}, force=True, sources=False,
+                              started=_st)
+        ck("halves-own-only-launches-ours-and-names-them",
+           _did == ["plugin", "default"] and _st == ["kitty", "slack"])
+        del _did[:]
+        engine.launch_missing({"windows": []}, force=True, own=False)
+        ck("halves-sources-only-asks-the-others", _did == ["sources"])
+    finally:
+        (engine.plugins, engine.desktop_relaunch_missing, engine.ipc,
+         engine.source_trigger, engine.source_trigger_plan) = real
+
+
 def _t_source_gone(ck):
     """A capture asked after the account's display went (a logoff that
     stopped the session first) is said as that, with the roster's age, not
@@ -20451,6 +20601,7 @@ def selftest():
                      _t_terminals, _t_cli_split,
                      _t_launch_source, _t_network_hold,
                      _t_session_ready, _t_source_gone,
+                     _t_own_login_wait,
                      _t_relaunch, _t_chrome, _t_chrome_sizes, _t_learn,
                      _t_geometry, _t_placement, _t_snapshots, _t_undo,
                      _t_profiles,
