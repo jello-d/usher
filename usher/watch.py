@@ -574,6 +574,7 @@ class Watcher:
         os.makedirs(STATE, exist_ok=True)
         self.launch = launch
         self.mode = None
+        self.login_stack = False
         # THE STORE AND THE PROFILE IT CAME FROM, as one pair. save_knowledge
         # takes the profile because resolving it per write bound the in-memory
         # store to one desk and the file it landed in to another, so a single
@@ -848,6 +849,10 @@ class Watcher:
         # first worker to reach here adopts; a respawn sees it gone and
         # restores.
         self.mode = take_mode()
+        # THE SAVED STACKING ORDER IS OWED ONLY TO A LOGIN'S RELAUNCH: a
+        # respawned worker or a reload finds the order already right.
+        self.login_stack = self.launch and self.mode not in ("quiet",
+                                                             "adopt")
         # LOCK FIRST, BEFORE ANY PLACEMENT, if this session was summoned. The
         # exposure is the gap between the console being logged in and being
         # locked, so nothing should widen it, and nothing is lost by closing
@@ -2257,6 +2262,7 @@ class Watcher:
             self._recheck_all()
         self._guarded("focus", self._give_focus_back)
         self._guarded("stacking", self._give_stacking_back)
+        self._guarded("stacking", self._give_login_stacking)
         if now >= self.visible_due:
             self.visible_due = now + VISIBLE_EVERY
             self._guarded("visible", self._ensure_visible)
@@ -3448,6 +3454,50 @@ class Watcher:
                     "leaving the re-place's")
         else:
             logline("stacking back: skipped: no stacking facility")
+
+    def _give_login_stacking(self):
+        """Put the stacking order saved before this login back, ONCE, when
+        the login's place window has closed: everything the relaunch brings
+        has mapped and been placed by then, each landing on top. Only the
+        windows matched to the saved layout are listed; the rest stay put.
+        Chrome's saved keys name the previous browser run, so they are
+        carried through the re-key log first. Runs on the placer thread."""
+        if not self.login_stack:
+            return
+        with self.lock:
+            busy = bool(self.pending) or bool(self.st.get("recheck"))
+        if busy or self._placing_now() or self._in_transition():
+            return
+        self.login_stack = False
+        snap = self.saved or {}
+        log, since = engine.read_rekey_log(), snap.get("time", 0)
+        saved = [(engine.carry_identity(w["key"], log, since)[0],
+                  w["stack"]) for w in snap.get("windows", [])
+                 if w.get("key") and isinstance(w.get("stack"),
+                                                (int, float))]
+        if not saved:
+            logline("stacking at login: the saved layout has no order "
+                    "(taken before usher kept one, or with no stacking "
+                    "facility); leaving the order the windows mapped in")
+            return
+        try:
+            rk = stacking.ranks(stacking.read(self.place_sock)[0])
+            live = [(v["id"], engine.identity(v), rk[v["id"]])
+                    for v in self.place_sock.list_views(
+                        filter_mapped_toplevel=True)
+                    if v.get("id") in rk]
+            order = stacking.login_order(saved, live)
+            if not order:
+                logline("stacking at login: none of the saved windows is "
+                        "open; nothing to order")
+                return
+            n, gone, layers = stacking.apply(self.place_sock, order)
+        except stacking.Absent as e:
+            logline(f"stacking at login: skipped: no stacking facility "
+                    f"({e})")
+            return
+        logline(f"stacking at login: {n} window(s) put back in their saved "
+                f"order ({layers} layer(s), {gone} gone)")
 
     def _give_stacking_back(self):
         """Put the frozen stacking order back, ONCE, after the re-place

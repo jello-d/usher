@@ -662,6 +662,14 @@ panel holding focus goes on top. Stock wayfire cannot report the order, so
 without the plugin usher says so once in its log and `usher doctor`, and leaves
 the stack as the re-place made it.
 
+**And at login.** Each capture records every window's place in its stack, so
+the snapshot a login restores from holds the order beside the positions. Once
+the login's place window closes (everything relaunched has mapped and been
+placed), usher puts the saved order back in one request, for the windows it
+can match to the saved layout (Chrome's carried through its restart, as
+`undo` does); anything else stays where it is. A window raised by hand during
+the place window can be put back under; once it closes, nothing reorders.
+
 **No map means no seeding**, which is the opt-out: with no hwdp, no surfaces
 file for this desk, or an unreadable one, usher behaves exactly as it did
 before, learning only.

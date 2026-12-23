@@ -19185,6 +19185,106 @@ def _t_focus(ck):
        cli.VERBS.get("last-focus", ("",))[0] == "mgr")
 
 
+def _t_login_stacking(ck):
+    """The stacking order saved before a login is put back once its place
+    window closes (stacking.ranks, login_order, Watcher._give_login_stacking,
+    engine.stamp_stack)."""
+    from . import stacking as S, watch as _ws
+    from .watch import Watcher
+    ck("login-ranks-are-places-bottom-0-to-top-1",
+       S.ranks([{"views": [5, 6, 7]}, {"views": [9]}])
+       == {5: 0.0, 6: 0.5, 7: 1.0, 9: 0.5})
+    # MATCHED BY KEY, twins paired in their live order, extras left out
+    _o = S.login_order([("a", 0.9), ("b", 0.1), ("t", 0.7), ("t", 0.2),
+                        ("gone", 0.5)],
+                       [(1, "a", 0.0), (2, "b", 1.0), (3, "t", 0.9),
+                        (4, "t", 0.3), (5, "new", 0.5)])
+    ck("login-order-is-the-saved-order-of-what-is-open",
+       _o == [2, 4, 3, 1])
+
+    class _Sock:
+        def __init__(self, views, wsets, absent=False):
+            self.views, self.wsets, self.sent = views, wsets, []
+            self.absent = absent
+
+        def send_json(self, msg):
+            self.sent.append(msg)
+            if self.absent:
+                raise Exception("Error reading message: Method "
+                                "stacking/get is not available.")
+            if msg["method"] == S.GET:
+                return {"wsets": self.wsets}
+            return {"set": len(msg["data"]["views"]), "skipped": [],
+                    "layers": 1}
+
+        def list_views(self, **k):
+            return self.views
+    _rows = [{"id": 1}, {"id": 2}, {"id": 3}]
+    engine.stamp_stack(_rows, _Sock([], [{"index": 1, "output": "e",
+                                          "views": [2, 1]}]))
+    ck("login-a-snapshot-row-carries-its-place",
+       _rows[0].get("stack") == 1.0 and _rows[1].get("stack") == 0.0
+       and "stack" not in _rows[2])
+    _rows = [{"id": 1}]
+    engine.stamp_stack(_rows, _Sock([], [], absent=True))
+    ck("login-no-facility-no-field", _rows == [{"id": 1}])
+    ck("login-every-snapshot-is-stamped",
+       "stamp_stack(windows, sock)" in inspect.getsource(engine.snapshot))
+    _login_stacking_watcher_cells(ck, S, _ws, Watcher, _Sock)
+
+
+def _login_stacking_watcher_cells(ck, S, _ws, Watcher, _Sock):
+    """The daemon's one-shot at the end of the login's place window."""
+    _logs = []
+    real = (_ws.logline, engine.identity, engine.read_rekey_log)
+    w = Watcher(launch=False)
+    _ps, _pn = w.place_sock, w._placing_now
+    try:
+        _ws.logline = _logs.append
+        engine.identity = lambda v: v["k"]
+        # CHROME'S SAVED KEY names the previous browser run: carried
+        engine.read_rekey_log = lambda: [(200.0, "chrome:win:1",
+                                          "chrome:win:9")]
+        w.saved = {"time": 100, "windows": [
+            {"key": "chrome:win:1", "stack": 1.0},
+            {"key": "kitty:/x", "stack": 0.0},
+            {"key": "old", "stack": 0.5}]}
+        _v = [{"id": 10, "k": "chrome:win:9"}, {"id": 11, "k": "kitty:/x"}]
+        w.place_sock = _Sock(_v, [{"index": 1, "output": "e",
+                                   "views": [10, 11]}])
+        w.login_stack = True
+        w._placing_now = lambda: True
+        w._give_login_stacking()
+        ck("login-stacking-waits-for-the-place-window-to-close",
+           w.login_stack and not w.place_sock.sent)
+        w._placing_now = lambda: False
+        w._give_login_stacking()
+        _set = [m for m in w.place_sock.sent if m["method"] == S.SET]
+        ck("login-stacking-puts-the-saved-order-back-once",
+           [m["data"]["views"] for m in _set] == [[11, 10]]
+           and not w.login_stack
+           and any("stacking at login: 2 window(s)" in m for m in _logs))
+        w._give_login_stacking()
+        ck("login-stacking-is-once",
+           len([m for m in w.place_sock.sent if m["method"] == S.SET]) == 1)
+        w.saved, w.login_stack = {"windows": [{"key": "a"}]}, True
+        w._give_login_stacking()
+        ck("login-stacking-says-when-the-layout-kept-no-order",
+           any("has no order" in m for m in _logs) and not w.login_stack)
+        w.saved = {"windows": [{"key": "kitty:/x", "stack": 0.0}]}
+        w.place_sock, w.login_stack = _Sock([], [], absent=True), True
+        w._give_login_stacking()
+        ck("login-stacking-without-the-facility-says-so",
+           any("no stacking facility" in m for m in _logs))
+    finally:
+        _ws.logline, engine.identity, engine.read_rekey_log = real
+        w.place_sock, w._placing_now = _ps, _pn
+    _src = inspect.getsource(Watcher.run)
+    ck("login-stacking-is-owed-only-to-a-logins-relaunch",
+       'self.login_stack = self.launch and self.mode not in ("quiet",'
+       in _src)
+
+
 def _t_stacking(ck):
     """The stacking order (usher/stacking.py): read from the compositor's
     optional `stacking` facility while settled, frozen when a display change
@@ -20606,7 +20706,7 @@ def selftest():
                      _t_geometry, _t_placement, _t_snapshots, _t_undo,
                      _t_profiles,
                      _t_migration, _t_watcher, _t_displays, _t_focus,
-                     _t_stacking,
+                     _t_stacking, _t_login_stacking,
                      _t_contracts):
             # WHEN A DESK WAS LAST USED is module state a store load
             # records, so one area's fixture stores must not decide another

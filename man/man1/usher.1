@@ -666,6 +666,13 @@ on top. Without the plugin (stock wayfire) usher logs once that it is doing
 without, and
 .B usher doctor
 says so.
+.PP
+Each capture records every window's place in its stack, so the snapshot a
+login restores from holds the order. When the login's place window closes,
+usher puts that order back in one request for the windows it can match to
+the saved layout (Chrome's carried through its restart); the rest stay where
+they are. A window raised by hand during the place window can be put back
+under; after it, nothing reorders.
 .SS Surfaces: a starting point at a desk you have never used
 The first dock at a new desk has nothing learned, so every window stays where
 it opens. A SURFACE MAP names a part of a panel at that desk, and a name is

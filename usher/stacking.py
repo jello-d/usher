@@ -173,6 +173,40 @@ def restore_list(wsets, top_view=None):
     return _ids([v for b in rest + top for v in b])
 
 
+def ranks(wsets):
+    """{view id: place in its set}, 0 the bottom and 1 the top, so places
+    in sets of different sizes compare. PURE."""
+    out = {}
+    for w in wsets:
+        vs = w["views"]
+        for i, v in enumerate(vs):
+            out[v] = round(i / (len(vs) - 1), 4) if len(vs) > 1 else 0.5
+    return out
+
+
+def login_order(saved, live):
+    """The live windows in their SAVED order, bottom to top, for one set
+    call at login. PURE.
+
+    `saved` is [(key, place)] from the snapshot taken before the login,
+    `live` [(view id, key, live place)]. Matched by key; windows that share
+    a key (twins an identity cannot tell apart) are paired in order, so
+    they keep their order among themselves and the group takes its saved
+    places. A live window with no saved place is left out, which the set
+    leaves where it is."""
+    want = {}
+    for k, place in saved:
+        want.setdefault(k, []).append(place)
+    have = {}
+    for vid, k, place in live:
+        have.setdefault(k, []).append((place, vid))
+    pairs = []
+    for k, places in want.items():
+        for s, (r, vid) in zip(sorted(places), sorted(have.get(k, []))):
+            pairs.append((s, r, vid))
+    return [vid for _s, _r, vid in sorted(pairs)]
+
+
 def apply(sock, views):
     """Ask for `views` (bottom to top) to be stacked in that order. Returns
     (set, skipped, layers). Raises Absent without the facility and

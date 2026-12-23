@@ -36,7 +36,7 @@ NINE MODULES, and the dependency runs ONE WAY:
     cli -> engine, watch, doctor, selftest
     watch -> engine, stacking, ready
     doctor -> engine, chrome, stacking, ready
-    engine -> chrome, toplevels, ready
+    engine -> chrome, toplevels, ready, stacking
 
 engine imports NO module that imports it, which is what keeps `usher save`
 from dragging in the daemon and makes each consumer's dependencies visible as

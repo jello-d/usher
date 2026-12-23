@@ -57,7 +57,7 @@ from .chrome import (CHROME_FLAGS, CHROME_STAGGER, browser_pids,
 # name so a test can stub `toplevels.list_toplevels` and have the engine see
 # it: a name imported here would be a snapshot, which is the stale-copy hazard
 # the package split already records for EXCLUDE_ERRORS and _PLUGINS.
-from . import ready, toplevels
+from . import ready, stacking, toplevels
 
 # pywayfire is needed only to talk to the live compositor, and is guarded so the
 # module still imports (and `usher selftest` runs) without it.
@@ -2271,6 +2271,7 @@ def snapshot(sock):
                 w["key"] = ""
             w["title"] = ""
         windows.append(w)
+    stamp_stack(windows, sock)
     return {
         "version": SNAPSHOT_VERSION,
         "time": int(time.time()),
@@ -2640,6 +2641,20 @@ def _owner(v):
         except Exception:
             pass
     return None
+
+
+def stamp_stack(windows, sock):
+    """Give each snapshot row its place in the stack (stacking.ranks,
+    `stack`), so a login can put the order back beside the positions.
+    Absent with no stacking plugin, or when it cannot be read: a snapshot
+    without it is what one was before."""
+    try:
+        rk = stacking.ranks(stacking.read(sock)[0])
+    except Exception:                                          # noqa: BLE001
+        rk = {}
+    for w in windows:
+        if w.get("id") in rk:
+            w["stack"] = rk[w["id"]]
 
 
 def identity(v):
