@@ -63,6 +63,9 @@ DEFAULT_TARGET = "usher-session-ready.target"
 # How long a request stays valid. Not a guess at readiness: a request older
 # than this belongs to a login that is over, and must not fire at an
 # unrelated later one.
+# READ BY tackup (86fa683), which parses THIS LINE'S SHAPE from the
+# installed file to check its portal probe's bound stays below it: change
+# the default or the spelling and tackup's test says so, on purpose.
 EXPIRY = float(os.environ.get("USHER_READY_EXPIRY", 300))
 
 SYSTEMD = "org.freedesktop.systemd1"
