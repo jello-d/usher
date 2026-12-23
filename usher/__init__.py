@@ -18,9 +18,12 @@ launch and its windows land. Once IDLE_SETTLE seconds pass with no new window
 are and stays. usher/include lists the few windows to keep snapping back
 even then (opt-in; empty = follow-me). usher/exclude always wins.
 
-SIX MODULES, and the dependency runs ONE WAY:
+EIGHT MODULES, and the dependency runs ONE WAY:
 
     chrome    the SNSS format and chrome identity. Imports nothing of ours.
+    toplevels the compositor's toplevel list over Wayland. A leaf too.
+    stacking  the stacking order, from an OPTIONAL compositor plugin. A
+              leaf; without the plugin every call raises Absent.
     engine    the store, window identity, the plugins, capture and restore
     watch     the daemon: Supervisor (the lock + the respawn loop) and
               Watcher (place on map, record continuously)
@@ -28,8 +31,8 @@ SIX MODULES, and the dependency runs ONE WAY:
     selftest  every offline check, grouped by area
     cli       main(), the verb dispatch, and the only entry to any of them
 
-    cli -> engine, watch, doctor, selftest      doctor -> engine, chrome
-    watch -> engine                             engine -> chrome
+    cli -> engine, watch, doctor, selftest      watch -> engine, stacking
+    doctor -> engine, chrome, stacking          engine -> chrome, toplevels
 
 engine imports NO module that imports it, which is what keeps `usher save`
 from dragging in the daemon and makes each consumer's dependencies visible as

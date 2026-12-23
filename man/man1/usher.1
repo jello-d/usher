@@ -614,6 +614,19 @@ profile, which is the historical behaviour. Override with
 .BR USHER_PROFILE .
 A pre-profile store is adopted into the current profile once, so no learned
 placement is lost on upgrade.
+.SS Stacking order
+A re-place moves windows one at a time and each move puts its window on top.
+When the compositor can report the stacking order (wayfire-mods'
+.B stacking
+plugin), usher reads it every second outside a display change, keeps the
+reading from just before one, and puts it back in a single request once the
+re-place has issued its placements and focus has been given back; it never
+moves focus. When an undock collapses several panels onto one, each panel's
+windows stay together in their own order and the panel that held focus goes
+on top. Without the plugin (stock wayfire) usher logs once that it is doing
+without, and
+.B usher doctor
+says so.
 .SS Surfaces: a starting point at a desk you have never used
 The first dock at a new desk has nothing learned, so every window stays where
 it opens. A SURFACE MAP names a part of a panel at that desk, and a name is

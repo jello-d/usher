@@ -1,0 +1,135 @@
+"""Stacking order (z-order): read it from the compositor, and put it back.
+
+AN OPTIONAL FACILITY, and the only module that knows it exists. Stock wayfire
+can raise a window (wm-actions/bring-to-front) but cannot REPORT the order,
+so this needs wayfire-mods' `stacking` plugin. Without that plugin every call
+here raises Absent, and the caller says once that it is doing without: usher
+then behaves exactly as it did before this module, which is the point of
+keeping it apart. A LEAF: it imports nothing from the rest of the package.
+
+WHAT IT IS FOR. A display change re-places windows one at a time, and each
+move lands its window on top, so the stack comes out in sweep order (wayfire
+itself would keep the order, but preserve-output parks the leaving panel's
+windows and usher's sweep is what moves them). The daemon keeps the last
+order it read while settled, freezes it when a change begins, and asks for it
+back ONCE after the sweep (stacking/set rewrites each layer's child list
+once, however many ids; a raise per placement would cost a scene rebuild
+each).
+
+WHY NOT FOCUS. Focus recency is no proxy: with focus-follows-mouse it says
+where the pointer wandered, not what is on top.
+
+THE PROTOCOL (wayfire-mods, agreed 2026-12-22):
+
+    stacking/get {}  -> {"wsets": [{"index": N, "output-id": M|null,
+                                    "output": "eDP-1"|null,
+                                    "views": [ids BOTTOM to top]}]}
+    stacking/set {"views": [ids bottom to top]}
+                     -> {"set": n, "skipped": [ids], "layers": k}
+
+Every workspace set is listed, parked ones too (an undock holds the leaving
+panel's windows in a wset with no output). Toplevel roots only. `set` takes a
+PARTIAL list: the listed views take the slots the listed views held, in the
+given order, and everything unlisted stays put. It never touches focus.
+"""
+
+GET = "stacking/get"
+SET = "stacking/set"
+
+
+class Absent(Exception):
+    """The compositor has no stacking facility (the plugin is not loaded)."""
+
+
+def is_absent(e):
+    """True when `e` says the method does not exist. PURE. pywayfire turns
+    wayfire's "No such method found!" into its own sentence naming the
+    method ("Method stacking/get is not available. ..."), so both are read;
+    any other error is a real failure and is not this."""
+    m = str(e)
+    return "No such method found" in m or (
+        "is not available" in m and "stacking/" in m)
+
+
+def _call(sock, method, data):
+    if sock is None:
+        raise Absent("no compositor connection")
+    try:
+        return sock.send_json({"method": method, "data": data})
+    except Exception as e:                                 # noqa: BLE001
+        if is_absent(e):
+            # pywayfire's first sentence, without its read-error prefix
+            m = str(e).split(".")[0]
+            raise Absent(m.split("message: ", 1)[-1]) from None
+        raise
+
+
+def _ids(seq):
+    """The integer ids in `seq`, in order, each once. A bool is not an id."""
+    out, seen = [], set()
+    for v in seq if isinstance(seq, list) else ():
+        if isinstance(v, int) and not isinstance(v, bool) and v not in seen:
+            seen.add(v)
+            out.append(v)
+    return out
+
+
+def parse_get(reply):
+    """A stacking/get reply as [{"output": name|None, "views": [ids]}],
+    bottom to top within each set. PURE. A malformed set is dropped and a
+    reply that is not the shape at all raises ValueError, so a caller never
+    takes another request's answer for an empty desk."""
+    ws = reply.get("wsets") if isinstance(reply, dict) else None
+    if not isinstance(ws, list):
+        raise ValueError(f"not a stacking reply: {str(reply)[:80]}")
+    out = []
+    for w in ws:
+        if not isinstance(w, dict):
+            continue
+        name = w.get("output")
+        out.append({"output": name if isinstance(name, str) else None,
+                    "views": _ids(w.get("views"))})
+    return out
+
+
+def read(sock):
+    """The compositor's stacking order now (parse_get's shape). Raises
+    Absent without the facility, ValueError on a reply of the wrong shape,
+    and whatever the socket raises otherwise."""
+    return parse_get(_call(sock, GET, {}))
+
+
+def restore_list(wsets, top_view=None):
+    """One bottom-to-top list of every view in `wsets`, for stacking/set.
+    PURE.
+
+    WITHIN A SET the order is the set's own. BETWEEN SETS there is none to
+    keep (they were on different panels, which never overlap), and that only
+    matters when an undock collapses several onto one panel: then each set
+    stays a block, in the order the compositor listed them, and the block
+    holding `top_view` (where focus was when the change began) goes on top.
+    A view listed twice keeps its first place."""
+    blocks = [list(w.get("views") or ()) for w in wsets or ()]
+    top = [b for b in blocks if top_view is not None and top_view in b]
+    rest = [b for b in blocks if not (top_view is not None
+                                      and top_view in b)]
+    return _ids([v for b in rest + top for v in b])
+
+
+def apply(sock, views):
+    """Ask for `views` (bottom to top) to be stacked in that order. Returns
+    (set, skipped, layers). Raises Absent without the facility and
+    ValueError on a reply of the wrong shape."""
+    r = _call(sock, SET, {"views": _ids(views)})
+    if not isinstance(r, dict) or not isinstance(r.get("set"), int):
+        raise ValueError(f"not a stacking/set reply: {str(r)[:80]}")
+    skipped = r.get("skipped")
+    layers = r.get("layers")
+    return (r["set"], len(skipped) if isinstance(skipped, list) else 0,
+            layers if isinstance(layers, int) else 0)
+
+
+def describe(wsets):
+    """`N window(s) over K set(s)`, for a log line or doctor. PURE."""
+    n = sum(len(w.get("views") or ()) for w in wsets or ())
+    return f"{n} window(s) over {len(wsets or ())} set(s)"

@@ -32,7 +32,7 @@ from collections import Counter
 from .chrome import is_chrome, is_chrome_slot
 # CONFIG_DIR is reached through the MODULE rather than imported by value, the
 # same hazard the daemon documents for anything that can be rebound.
-from . import engine
+from . import engine, stacking
 from .engine import (KB_SCHEMA, LOCAL_HOST, PLUGIN_HOOKS, STATE, TERM_KEY_RE,
                      WayfireSocket, app_of, hwdp_id, is_mux_term, live_keys,
                      load_knowledge, load_snapshot, match, mux_candidates,
@@ -853,10 +853,30 @@ def _doctor_compositor(out):
         out("     a tool that does not search will fail in this shell")
     else:
         out(f"  socket       {engine.wayfire_socket()}  (from the environment)")
+    _doctor_stacking(out, sock)
     if not live:
         out("  (no windows open: the sections below are answered, not"
             " skipped)")
     return live, outs, True
+
+
+def _doctor_stacking(out, sock):
+    """Whether the compositor can report and restore the stacking order
+    (usher/stacking.py). Its absence is a degraded feature, not a fault:
+    stock wayfire has no such facility."""
+    try:
+        w = stacking.read(sock)
+    except stacking.Absent:
+        out("  stacking     not available (wayfire-mods' `stacking` plugin is"
+            " not loaded):")
+        out("               a display change leaves windows in the order it"
+            " re-placed them")
+        return
+    except Exception as e:                                 # noqa: BLE001
+        out(f"  !! stacking   the facility did not answer properly ({e})")
+        return
+    out(f"  stacking     {stacking.describe(w)}; a display change puts it"
+        " back")
 
 
 def do_doctor():

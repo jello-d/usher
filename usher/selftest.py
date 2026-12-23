@@ -18388,6 +18388,198 @@ def _t_focus(ck):
        cli.VERBS.get("last-focus", ("",))[0] == "mgr")
 
 
+def _t_stacking(ck):
+    """The stacking order (usher/stacking.py): read from the compositor's
+    optional `stacking` facility while settled, frozen when a display change
+    begins, and put back ONCE after the re-place and the focus-back. Without
+    the facility every step says so and does nothing."""
+    from . import stacking as S, watch as _ws
+    from .watch import Watcher
+    _NSM = ("Error reading message: Method stacking/get is not available."
+            "                     Please ensure that the 'stacking' Wayfire"
+            " plugin is enabled.")
+
+    class _Sock:
+        def __init__(self, get=None, put=None, absent=False):
+            self.sent, self.get, self.put = [], get, put
+            self.absent = absent
+
+        def send_json(self, msg):
+            self.sent.append(msg)
+            if self.absent:
+                raise Exception(_NSM)
+            if msg["method"] == S.GET:
+                return self.get
+            return self.put
+    _GOT = {"wsets": [
+        {"index": 1, "output-id": 1, "output": "eDP-1",
+         "views": [3, 4, True, 4]},
+        {"index": 2, "output-id": None, "output": None, "views": [7, 8]},
+        "junk"]}
+    # THE READ: bottom to top per set, a parked set's output None, a bool
+    # or repeated id dropped, a malformed set dropped
+    _w = S.parse_get(_GOT)
+    ck("stacking-read-keeps-each-sets-order",
+       _w == [{"output": "eDP-1", "views": [3, 4]},
+              {"output": None, "views": [7, 8]}])
+    for _bad in (None, [], {"wsets": "x"}, {"views": [1]}):
+        try:
+            S.parse_get(_bad)
+            _ok = False
+        except ValueError:
+            _ok = True
+        ck(f"stacking-read-refuses-another-reply-{str(_bad)[:12]}", _ok)
+    # ABSENT is the missing method, in either wording, and nothing else
+    ck("stacking-absent-is-the-missing-method",
+       S.is_absent(Exception(_NSM))
+       and S.is_absent(Exception("No such method found!"))
+       and not S.is_absent(Exception("Response timeout"))
+       and not S.is_absent(Exception("bad-request: views")))
+    for _what, _sock in (("no-plugin", _Sock(absent=True)),
+                         ("no-socket", None)):
+        _r = []
+        for _fn in (lambda: S.read(_sock), lambda: S.apply(_sock, [1])):
+            try:
+                _fn()
+                _r.append(False)
+            except S.Absent:
+                _r.append(True)
+        ck(f"stacking-without-the-facility-raises-absent-{_what}",
+           _r == [True, True])
+
+    class _Boom:
+        def send_json(self, msg):
+            raise Exception("Response timeout")
+    try:
+        S.read(_Boom())
+        _ok = False
+    except S.Absent:
+        _ok = False
+    except Exception:                                      # noqa: BLE001
+        _ok = True
+    ck("stacking-a-real-failure-is-not-absent", _ok)
+    # THE RESTORE LIST: each set a block in the listed order, the block
+    # holding the focus-back window on top, every id once
+    _ws2 = [{"views": [1, 2]}, {"views": [3, 4]}, {"views": [5, 2]}]
+    ck("stacking-restore-keeps-the-listed-order-without-a-top",
+       S.restore_list(_ws2) == [1, 2, 3, 4, 5])
+    ck("stacking-restore-puts-the-focused-set-on-top",
+       S.restore_list(_ws2, 3) == [1, 2, 5, 3, 4])
+    ck("stacking-restore-of-an-unknown-top-changes-nothing",
+       S.restore_list(_ws2, 99) == [1, 2, 3, 4, 5]
+       and S.restore_list([], 1) == [] and S.restore_list(None) == [])
+    # THE WRITE: one request naming every view, the counts read back
+    _sk = _Sock(put={"set": 3, "skipped": [9], "layers": 2})
+    ck("stacking-apply-sends-one-set-and-reads-its-counts",
+       S.apply(_sk, [1, 2, 9, True]) == (3, 1, 2)
+       and _sk.sent == [{"method": S.SET, "data": {"views": [1, 2, 9]}}])
+    try:
+        S.apply(_Sock(put={"result": "ok"}), [1])
+        _ok = False
+    except ValueError:
+        _ok = True
+    ck("stacking-apply-refuses-another-reply", _ok)
+    _stacking_watcher_cells(ck, Watcher, _ws, _Sock, _GOT, _NSM)
+
+
+def _stacking_watcher_cells(ck, Watcher, _ws, _Sock, _GOT, _NSM):
+    """The daemon's half: poll, freeze, owe, give back."""
+    import inspect as _insp
+    _logs = []
+    _rlog = _ws.logline
+    _ws.logline = _logs.append
+    w = Watcher(launch=False)
+    _ps = w.place_sock
+    try:
+        # WITHOUT THE FACILITY: said once, not asked again until the retry
+        _no = _Sock(absent=True)
+        w._poll_stacking(_no)
+        w._poll_stacking(_no)
+        ck("stacking-poll-without-the-facility-says-so-once",
+           w.stack_have is False and w.stack_last is None
+           and len(_no.sent) == 1
+           and sum("cannot report" in m for m in _logs) == 1)
+        w.stack_retry = 0.0
+        _yes = _Sock(get=_GOT)
+        w._poll_stacking(_yes)
+        ck("stacking-poll-finds-a-facility-loaded-later",
+           w.stack_have is True and w.stack_last is not None
+           and w.stack_last[1][0]["views"] == [3, 4]
+           and any("reports it" in m for m in _logs))
+        # A CHANGE BEGINNING FREEZES THE LAST READING; the re-place owes
+        # it back with the focus-back window's set on top
+        w.transition_until = 0.0
+        w._on_event({"event": "output-removed", "output": {"name": "DP-9"}})
+        ck("stacking-a-change-freezes-the-last-reading",
+           w.stack_frozen is not None
+           and w.stack_frozen[1] == w.stack_last[1])
+        w.focus_frozen = (3, __import__("time").time())
+        w._owe_focus()
+        ck("stacking-the-re-place-owes-the-frozen-order",
+           (w.stack_owed or {}).get("order") == [7, 8, 3, 4]
+           and w.stack_frozen is None)
+        # NOTHING WHILE THE RE-PLACE OR THE FOCUS-BACK IS PENDING
+        _put = _Sock(put={"set": 4, "skipped": [], "layers": 1})
+        w.place_sock = _put
+        _fo, w.focus_owed = w.focus_owed, {"vid": 3, "until": 9e12}
+        w._give_stacking_back()
+        w.focus_owed = None
+        w.pending = {9: {"v": {"id": 9}, "due": 0}}
+        w._give_stacking_back()
+        w.pending = {}
+        w.sweep_wait = {"until": 9e12}
+        w._give_stacking_back()
+        w.sweep_wait = None
+        ck("stacking-back-waits-for-the-re-place-and-focus-back",
+           _put.sent == [] and w.stack_owed is not None)
+        w._give_stacking_back()
+        w._give_stacking_back()
+        ck("stacking-back-sends-the-order-once",
+           _put.sent == [{"method": "stacking/set",
+                          "data": {"views": [7, 8, 3, 4]}}]
+           and w.stack_owed is None
+           and any("stacking back: 4 window(s) in 1 layer(s), 0 gone" in m
+                   for m in _logs))
+        # A FACILITY GONE BY THEN is said, and raises nothing
+        w.stack_owed = {"order": [1], "until": 0}
+        w.place_sock = _Sock(absent=True)
+        w._give_stacking_back()
+        ck("stacking-back-without-the-facility-says-skipped",
+           w.stack_owed is None
+           and any("skipped: no stacking facility (Method" in m
+                   for m in _logs))
+        # A CHANGE NOT SEEN BEGINNING (nothing frozen) owes the last
+        # reading, which no re-place has disturbed yet
+        w.stack_frozen = None
+        w.stack_last = (__import__("time").time(),
+                        [{"output": "DP-9", "views": [5, 6]}])
+        w._owe_focus()
+        ck("stacking-unfrozen-change-owes-the-last-reading",
+           (w.stack_owed or {}).get("order") == [5, 6])
+        # NOTHING READ: nothing owed, and the log says which absence
+        for _have, _say in ((False, "skipped: no stacking facility"),
+                            (True, "no order was read before")):
+            del _logs[:]
+            w.stack_have, w.stack_last, w.stack_frozen = _have, None, None
+            w._owe_focus()
+            ck(f"stacking-nothing-read-owes-nothing-{_have}",
+               w.stack_owed is None and any(_say in m for m in _logs))
+        # WIRING, from the source: the placer gives stacking back AFTER
+        # focus, and the capture loop polls only outside a change
+        _st = _insp.getsource(Watcher._placer_step)
+        ck("stacking-back-runs-after-focus-back-in-the-placer",
+           0 < _st.find("_give_focus_back") < _st.find(
+               "_give_stacking_back"))
+        _cl = _insp.getsource(Watcher._capture_loop)
+        ck("stacking-is-polled-only-outside-a-change",
+           "if not self._in_transition():\n"
+           "                    self._poll_stacking(cap)" in _cl)
+    finally:
+        _ws.logline = _rlog
+        w.place_sock = _ps
+        w.transition_until = 0.0
+
+
 def _focus_back_cells(ck, w, V, S):
     """THE FOCUS-BACK after a display-change re-place (hwdp U8): ONCE, at
     the END, only onto a window still there and on show."""
@@ -19539,6 +19731,7 @@ def selftest():
                      _t_geometry, _t_placement, _t_snapshots, _t_undo,
                      _t_profiles,
                      _t_migration, _t_watcher, _t_displays, _t_focus,
+                     _t_stacking,
                      _t_contracts):
             # WHEN A DESK WAS LAST USED is module state a store load
             # records, so one area's fixture stores must not decide another

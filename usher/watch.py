@@ -26,7 +26,7 @@ import time
 # So the one this module reads is reached through the MODULE instead
 # (engine.EXCLUDE_ERRORS). Everything imported by name below is a constant or a
 # function, which a rebind never touches.
-from . import chrome, engine
+from . import chrome, engine, stacking
 from .engine import (PLACE_CAP, ARM_FILE, CAPTURE_FILE, EXCLUDE_FILE,
                      FORGET_FILE, UNDO_FILE,
                      IDLE_SETTLE,
@@ -204,6 +204,11 @@ DOCK_HOLD = engine.DOCK_HOLD
 # Bounded: past this many seconds after the re-place it is done whatever is
 # pending, and for this long after it our own cross-output moves keep it.
 FOCUS_BACK_CAP = 30.0
+# STACKING (z-order), when the compositor can report it (usher/stacking.py):
+# read every capture tick outside a display change. Without the facility it
+# is asked again this often, so a plugin loaded later is found; each change
+# of answer is logged once.
+STACK_RETRY = 60.0
 # While a display change is in force the capture loop looks for hwdp's
 # request (and the grid a waiting re-place needs) this often, not once a
 # second (_nap).
@@ -667,6 +672,15 @@ class Watcher:
         # until when focus given back is kept across our own cross-output
         # moves (_seat_view); 0 when no re-place has given it back.
         self.focus_kept = 0.0
+        # STACKING: the last order read while settled, (time, wsets); the
+        # one frozen when a change began; the restore the re-place owes,
+        # {"order", "until"}; and whether the facility answered last time
+        # (None until asked), with when to ask again if it did not.
+        self.stack_last = None
+        self.stack_frozen = None
+        self.stack_owed = None
+        self.stack_have = None
+        self.stack_retry = 0.0
         # THE WINDOW A DRAG HOLDS: the focused view at the moment `move` or
         # `resize` switched on. Focus itself cannot answer during the drag,
         # since the grab CLEARS it (a `view-focused` with no view follows the
@@ -2178,6 +2192,7 @@ class Watcher:
         if again:
             self._recheck_all()
         self._guarded("focus", self._give_focus_back)
+        self._guarded("stacking", self._give_stacking_back)
         if now >= self.visible_due:
             self.visible_due = now + VISIBLE_EVERY
             self._guarded("visible", self._ensure_visible)
@@ -2488,6 +2503,8 @@ class Watcher:
                     self._sources_due()
                 self._seed_focus(cap)
                 self._write_status()
+                if not self._in_transition():
+                    self._poll_stacking(cap)
                 pollstreak = 0
             except Exception as e:                         # noqa: BLE001
                 pollstreak += 1
@@ -3163,6 +3180,7 @@ class Watcher:
         logline(f"displays changing ({why}): holding capture for "
                 f"{DOCK_HOLD:.0f}s")
         self._freeze_focus(time.time())
+        self._freeze_stacking()
 
     def _seed_focus(self, sock):
         """Record where focus is when NOTHING has been recorded yet, by
@@ -3240,6 +3258,112 @@ class Watcher:
             vid = (fr[0] if fr and fr[1] >= now - 600 else self.focused)
             self.focus_owed = ({"vid": vid, "until": now + FOCUS_BACK_CAP}
                                if vid is not None else None)
+        self._owe_stacking(vid, now)
+
+    def _poll_stacking(self, sock):
+        """Read the compositor's stacking order, so a display change has
+        the one from just before it (_freeze_stacking). Capture thread, and
+        never during a change: the order then is the one the change and the
+        re-place are making.
+
+        WITHOUT THE FACILITY (stock wayfire) this says so once and asks again
+        every STACK_RETRY. ANY OTHER FAILURE drops the last reading rather
+        than keep an order that may be stale, and is logged once until the
+        facility answers again."""
+        now = time.time()
+        if self.stack_have is False and now < self.stack_retry:
+            return
+        try:
+            w = stacking.read(sock)
+        except Exception as e:                             # noqa: BLE001
+            if self.stack_have is not False:
+                if isinstance(e, stacking.Absent):
+                    logline("stacking: the compositor cannot report the "
+                            "window stacking order (wayfire-mods' `stacking`"
+                            " plugin is not loaded); a display change "
+                            "leaves windows in the order it re-placed them")
+                else:
+                    logline(f"stacking: could not read the order ({e})")
+            self.stack_have = False
+            self.stack_retry = now + STACK_RETRY
+            with self.lock:
+                self.stack_last = None
+            return
+        if self.stack_have is not True:
+            logline(f"stacking: the compositor reports it "
+                    f"({stacking.describe(w)}); a display change puts it "
+                    f"back")
+        self.stack_have = True
+        with self.lock:
+            self.stack_last = (now, w)
+
+    def _freeze_stacking(self):
+        """Keep the stacking order from before the display change now
+        beginning, for the re-place to put back. The last reading is from
+        before it, because _poll_stacking stops while a change is in force.
+        It stands until the re-place consumes it (_owe_stacking)."""
+        with self.lock:
+            last = self.stack_last
+            self.stack_frozen = last
+        if last is not None:
+            logline(f"stacking before the change: "
+                    f"{stacking.describe(last[1])}, read "
+                    f"{time.time() - last[0]:.1f}s before")
+
+    def _owe_stacking(self, top_view, now):
+        """Arm the stacking restore for the re-place just started, from
+        the order frozen when the change began. `top_view` is the window
+        focus goes back to: its set goes on top when an undock collapses
+        several onto one panel (stacking.restore_list). Consumed by
+        _give_stacking_back. Says why when there is nothing to put back."""
+        with self.lock:
+            fr, self.stack_frozen = self.stack_frozen, None
+            # A CHANGE NOT SEEN BEGINNING (the drift backstop), or a freeze
+            # left by an older one that never re-placed: the last reading,
+            # which no re-place has disturbed yet, as _owe_focus does.
+            if fr is None or fr[0] < now - 600:
+                fr = self.stack_last
+            order = (stacking.restore_list(fr[1], top_view)
+                     if fr is not None else [])
+            self.stack_owed = ({"order": order, "until": now
+                                + FOCUS_BACK_CAP} if order else None)
+        if order:
+            return
+        if self.stack_have is True:
+            logline("stacking back: no order was read before the change; "
+                    "leaving the re-place's")
+        else:
+            logline("stacking back: skipped: no stacking facility")
+
+    def _give_stacking_back(self):
+        """Put the frozen stacking order back, ONCE, after the re-place
+        has issued its placements and focus has been given back: each move
+        put its window on top, and this is the one call that undoes that
+        (one rewrite per layer, however many windows). AFTER focus-back, so
+        nothing that follows it raises a window out of order; it never
+        moves focus itself. Like the focus-back it does not wait for the
+        read-backs, so a rare cross-output retry can still raise its window.
+        Windows that went away are skipped by the compositor and counted.
+        Runs on the placer thread, place_sock's writer."""
+        now = time.time()
+        with self.lock:
+            so = self.stack_owed
+            if not so:
+                return
+            busy = (self.focus_owed is not None or bool(self.pending)
+                    or bool(self.st.get("recheck"))
+                    or self.sweep_wait is not None)
+            if busy and now < so["until"]:
+                return
+            self.stack_owed = None
+        late = " (the re-place had not settled)" if busy else ""
+        try:
+            n, gone, layers = stacking.apply(self.place_sock, so["order"])
+        except stacking.Absent as e:
+            logline(f"stacking back: skipped: no stacking facility ({e})")
+            return
+        logline(f"stacking back: {n} window(s) in {layers} layer(s), "
+                f"{gone} gone{late}")
 
     def _give_focus_back(self):
         """Focus the window the person was on, ONCE, as soon as the
@@ -3371,6 +3495,7 @@ class Watcher:
             logline("this display change was not seen beginning; "
                     "recording focus now")
             self._freeze_focus(time.time())
+            self._freeze_stacking()
         # THE THREE QUESTIONS FOR hwdp, ASKED AT ONCE. Each is a subprocess
         # (70, 125 and 160ms measured on dragonfly) and none needs another's
         # answer, so serially they were a third of a second of a dock the
