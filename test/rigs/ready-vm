@@ -1,0 +1,199 @@
+#!/bin/sh
+# ready-vm - does an account's resume wait for its session, END TO END?
+#
+# RUN BY HAND, not by test/run: it boots a VM and installs packages in it.
+#
+# WHAT IT COVERS that nothing else can, because each needs a second uid, a
+# real sudo and a real systemd user manager:
+#
+#     S1  control      no session-ready file: the resume starts at once
+#     S2  the wait     the readiness target held 4s, then reached: ready
+#     S3  cancel       the owner killed mid-wait: the account's waiter,
+#                      behind sudo, ends and starts nothing
+#     S4  double       two resumes at once: one set of launches
+#     S5  heal         the target fails, apps start loudly, the "portal"
+#                      comes back (Restart=), and the owner is told what
+#                      started early
+#     P   the portal   what Settings.ReadOne color-scheme answers with the
+#                      gtk backend up, down, and arriving late (MEASURED and
+#                      reported; no verdict, it is the question tackup's
+#                      probe rests on)
+#
+# A PLAIN CLOUD IMAGE, not tackup's provisioned base: usher's contract is the
+# target NAME, so the target here Requires two stand-ins the rig controls (a
+# gate and a probe), and the hook is tackup's minus the registry lookup. The
+# display is a headless sway (it speaks ext_foreign_toplevel_list_v1, which
+# usher lists windows with); the one roster app is foot.
+#
+#   test/rigs/ready-vm [scratch-dir]   (default /var/tmp/usher-$USER/ready-vm)
+#   RV_IMG=<cloud image>               (default: fetched once, checksummed)
+#   RV_REPLAY=<console log>            judge an existing run, boot nothing
+#
+# Watch it live: tail -f <scratch>/console.log
+set -eu
+
+HERE=$(cd "$(dirname "$0")" && pwd)
+TREE=$(cd "$HERE/../.." && pwd)
+VM=${1:-/var/tmp/usher-${USER:-$(id -un)}/ready-vm}
+REL=${RV_RELEASE:-resolute}
+IMGNAME=$REL-server-cloudimg-amd64.img
+URL=https://cloud-images.ubuntu.com/$REL/current
+
+_die() { echo "ready-vm: $*" >&2; exit 2; }
+
+# THE SEAM THAT MAKES THE VERDICT TESTABLE: a planted console log is judged
+# exactly as a real run's is, in a second.
+REPLAY=${RV_REPLAY:-}
+if [ -n "$REPLAY" ]; then
+  [ -f "$REPLAY" ] || _die "no such console log: $REPLAY"
+  C=$REPLAY
+else
+  command -v qemu-system-x86_64 >/dev/null 2>&1 || _die "qemu missing"
+  command -v xorriso >/dev/null 2>&1 || _die "xorriso missing"
+  mkdir -p "$VM"
+  C=$VM/console.log
+  IMG=${RV_IMG:-$VM/$IMGNAME}
+  if [ ! -f "$IMG" ]; then
+    echo "== fetching $IMGNAME once (checksummed) =="
+    curl -fL --retry 3 -o "$IMG.part" "$URL/$IMGNAME"
+    curl -fsSL -o "$VM/SHA256SUMS" "$URL/SHA256SUMS"
+    _want=$(awk -v f="*$IMGNAME" '$2 == f { print $1 }' "$VM/SHA256SUMS")
+    _have=$(sha256sum "$IMG.part" | cut -d' ' -f1)
+    [ -n "$_want" ] && [ "$_want" = "$_have" ] \
+      || _die "checksum mismatch for $IMGNAME (want '$_want', have $_have)"
+    mv "$IMG.part" "$IMG"
+  fi
+
+  echo "== seed: the guest script, the owner probe, usher from this tree =="
+  rm -f "$C" "$VM/rv.qcow2" "$VM/seed.iso"
+  # THE SEED'S TWO FILES by name: no recursive remove of a variable path.
+  mkdir -p "$VM/seed"
+  rm -f "$VM/seed/user-data" "$VM/seed/meta-data"
+  printf 'instance-id: rv-%s\nlocal-hostname: readyvm\n' "$(date +%s)" \
+    > "$VM/seed/meta-data"
+  tar czf "$VM/usher-py.tgz" -C "$TREE" $(cd "$TREE" && ls usher/*.py)
+  {
+    printf '#cloud-config\nwrite_files:\n'
+    for _f in "rv-guest:/usr/local/bin/rv-guest:0755:$HERE/ready-vm-guest" \
+        "owner:/usr/local/share/readyvm/owner.py:0644:$HERE/ready-vm-owner.py" \
+        "py:/usr/local/share/readyvm/usher-py.tgz:0644:$VM/usher-py.tgz"; do
+      _dst=$(printf '%s' "$_f" | cut -d: -f2)
+      _mode=$(printf '%s' "$_f" | cut -d: -f3)
+      _src=$(printf '%s' "$_f" | cut -d: -f4-)
+      printf '  - path: %s\n    permissions: "%s"\n' "$_dst" "$_mode"
+      printf '    encoding: b64\n    content: %s\n' "$(base64 -w0 "$_src")"
+    done
+    printf 'runcmd:\n  - [ /usr/local/bin/rv-guest ]\n'
+  } > "$VM/seed/user-data"
+  xorriso -as mkisofs -R -J -V CIDATA -o "$VM/seed.iso" \
+    "$VM/seed/user-data" "$VM/seed/meta-data" >/dev/null 2>&1
+
+  echo "== COW overlay on the cloud image (the image stays untouched) =="
+  qemu-img create -q -f qcow2 -F qcow2 -b "$IMG" "$VM/rv.qcow2" 20G
+  echo "== boot: packages, then five cases and the portal; minutes =="
+  echo "   live: tail -f $C"
+  timeout "${RV_TIMEOUT:-1800}" qemu-system-x86_64 -enable-kvm \
+    -m "${RV_MEM:-4096}" -smp "${RV_SMP:-4}" -cpu host \
+    -drive file="$VM/rv.qcow2",if=virtio,format=qcow2 \
+    -drive file="$VM/seed.iso",if=virtio,format=raw \
+    -netdev user,id=n0 -device virtio-net-pci,netdev=n0 \
+    -display none -serial file:"$C" -monitor none -no-reboot || true
+fi
+
+# Not anchored: the serial is shared with a getty.
+_val() { sed -n "s/.*RV_$1=//p" "$C" 2>/dev/null | tail -1 | tr -d '\r'; }
+
+echo ""
+for _g in "THE BED:APT_RC SWAY PORTAL BUSES SUDOERS_RC ACC_DISPLAY TOPLEVELS
+ROSTER" \
+    "S1 CONTROL:S1_OUT S1_FOOT" \
+    "S2 THE WAIT:S2_WAITING S2_OUT S2_FOOT" \
+    "S3 CANCEL:S3_WAITING S3_OWNER_PID S3_ACCOUNT_GONE_Q S3_ACCOUNT_LEFT
+S3_SUDO_LEFT S3_FOOT" \
+    "S4 DOUBLE:S4_WAITING S4_OUT_A S4_OUT_B S4_FOOT S4_UNITS S4_ALREADY" \
+    "S5 HEAL:S5_EARLY_FOOT S5_OUT" \
+    "THE OWNER'S LOG:OWNER_LOG" \
+    "P THE PORTAL (measured):P1_BOTH_UP P1_GTK P2_GTK_DOWN P3_GTK_LATE
+P4_FRONTEND_RESTARTED"; do
+  echo "===== ${_g%%:*} ====="
+  for _k in ${_g#*:}; do
+    printf '  %-22s %s\n' "$_k" "$(_val "$_k")"
+  done
+done
+printf '  %-22s %s\n' RESULT "$(_val RESULT)"
+echo ""
+
+if [ "$(_val RESULT)" != done ]; then
+  echo "RIG INCONCLUSIVE: the guest did not finish (see $C)"
+  exit 2
+fi
+# THE BED FIRST: a case judged on a bed that is not there says nothing.
+_bad=""
+[ "$(_val APT_RC)" = 0 ] || _bad="$_bad packages(rc $(_val APT_RC))"
+[ "$(_val BUSES)" = yes ] || _bad="$_bad user-buses"
+[ "$(_val SUDOERS_RC)" = 0 ] || _bad="$_bad sudoers"
+case "$(_val TOPLEVELS)" in
+  0) ;;
+  *) _bad="$_bad toplevels($(_val TOPLEVELS))" ;;
+esac
+case "$(_val ROSTER)" in
+  *foot*) ;;
+  *) _bad="$_bad roster" ;;
+esac
+if [ -n "$_bad" ]; then
+  echo "RIG INCONCLUSIVE: the bed is missing:$_bad"
+  exit 2
+fi
+
+_fail=""
+_add() { _fail="$_fail
+  - $1"; }
+_outcome() { printf '%s' "$1" | sed -n 's/.*"outcome": "\([a-z]*\)".*/\1/p'; }
+
+# S1 IS THE CONTROL: if it did not launch, nothing below means anything.
+if [ "$(_outcome "$(_val S1_OUT)")" != unwired ] \
+    || [ "$(_val S1_FOOT)" != 1 ]; then
+  echo "RIG INCONCLUSIVE: the control did not launch (S1: $(_val S1_OUT),"
+  echo "  foot windows $(_val S1_FOOT))"
+  exit 2
+fi
+
+_s2=$(_val S2_OUT)
+[ "$(_outcome "$_s2")" = ready ] || _add "S2: outcome not ready: $_s2"
+_sec=$(printf '%s' "$_s2" | sed -n 's/.*"seconds": \([0-9]*\).*/\1/p')
+[ "${_sec:-0}" -ge 3 ] || _add "S2: waited ${_sec:-?}s for a 4s gate"
+[ "$(_val S2_FOOT)" = 1 ] || _add "S2: $(_val S2_FOOT) foot window(s)"
+
+case "$(_val S3_WAITING)" in
+  TIMEOUT|"") _add "S3: the account never reached its wait" ;;
+esac
+[ "$(_val S3_OWNER_PID)" != NONE ] || _add "S3: no owner process to kill"
+[ "$(_val S3_ACCOUNT_LEFT)" = 0 ] \
+  || _add "S3: the account's waiter outlived its owner (through sudo)"
+[ "$(_val S3_FOOT)" = 0 ] \
+  || _add "S3: $(_val S3_FOOT) foot window(s) after a cancelled resume"
+
+[ "$(_outcome "$(_val S4_OUT_A)")" = ready ] \
+  || _add "S4: first resume: $(_val S4_OUT_A)"
+[ "$(_outcome "$(_val S4_OUT_B)")" = ready ] \
+  || _add "S4: second resume: $(_val S4_OUT_B)"
+[ "$(_val S4_FOOT)" = 1 ] || _add "S4: $(_val S4_FOOT) foot window(s)"
+[ "$(_val S4_UNITS)" = 1 ] || _add "S4: $(_val S4_UNITS) launch unit(s)"
+
+_s5=$(_val S5_OUT)
+[ "$(_val S5_EARLY_FOOT)" = 1 ] \
+  || _add "S5: the loud launch did not start foot ($(_val S5_EARLY_FOOT))"
+case "$_s5" in
+  *'"early": ["foot"]'*'"healed": "ready"'*) ;;
+  *) _add "S5: no heal naming foot: $_s5" ;;
+esac
+[ "$(_outcome "$(printf '%s' "$_s5" | sed 's/.*RVO healed//')")" = failed ] \
+  || _add "S5: the first outcome was not failed: $_s5"
+
+if [ -n "$_fail" ]; then
+  echo "RIG FAILED:$_fail"
+  exit 1
+fi
+echo "RIG PASSED: wait, cancel through sudo, double resume and heal, end to"
+echo "            end (the portal rows above are measurements, not verdicts)"
+[ -n "$REPLAY" ] || rm -f "$VM/rv.qcow2" "$VM/seed.iso" "$VM/usher-py.tgz"

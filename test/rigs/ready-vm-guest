@@ -1,0 +1,328 @@
+#!/bin/sh
+# The guest half of ready-vm. Runs as root via cloud-init runcmd.
+#
+# NO INTERPOLATION FROM THE HOST: delivered base64-encoded as its own file,
+# so nothing here can run on the host (the unquoted-heredoc trap).
+#
+# Output goes to /dev/ttyS0, never /dev/console (the host reads the serial).
+# Every fact is one `RV_<NAME>=<value>` line; the host judges, this reports.
+set -u
+exec 2>/dev/ttyS0
+
+M() { printf 'RV_%s=%s\n' "$1" "$2" > /dev/ttyS0 2>&1; }
+R() { printf 'RV: %s\n' "$*" > /dev/ttyS0 2>&1; }
+
+SH=/usr/local/share/readyvm
+OWN=rvo
+ACC=rva
+RV=/var/lib/rv
+
+# ============================== PHASE 0: THE BED ==========================
+R "===== phase 0: packages, accounts, usher ====="
+export DEBIAN_FRONTEND=noninteractive
+apt-get update -q > /dev/ttyS0 2>&1
+# dbus-user-session BEFORE the accounts linger, so their managers get a bus
+apt-get install -y -q --no-install-recommends sway foot \
+  xdg-desktop-portal xdg-desktop-portal-gtk python3-jeepney \
+  dbus-user-session dconf-gsettings-backend gsettings-desktop-schemas \
+  libglib2.0-bin sudo > /dev/ttyS0 2>&1
+M APT_RC $?
+M SWAY "$(sway --version 2>/dev/null | head -1)"
+M PORTAL "$(dpkg-query -W -f '${Version}' xdg-desktop-portal 2>/dev/null)"
+
+useradd -m -s /bin/sh "$OWN"
+useradd -m -s /bin/sh "$ACC"
+UO=$(id -u "$OWN")
+UA=$(id -u "$ACC")
+loginctl enable-linger "$OWN" "$ACC"
+_n=0
+while [ ! -S "/run/user/$UA/bus" ] || [ ! -S "/run/user/$UO/bus" ]; do
+  _n=$((_n + 1))
+  [ "$_n" -gt 120 ] && break
+  sleep 0.5
+done
+M BUSES "$([ -S "/run/user/$UA/bus" ] && [ -S "/run/user/$UO/bus" ] \
+  && echo yes || echo MISSING)"
+
+mkdir -p /opt/usher-rig
+tar xzf "$SH/usher-py.tgz" -C /opt/usher-rig
+cat > /usr/local/bin/usher-mgr <<'EOF'
+#!/bin/sh
+PYTHONPATH=/opt/usher-rig exec python3 -c \
+  'from usher.cli import main_mgr; main_mgr()' "$@"
+EOF
+cat > /usr/local/bin/usher <<'EOF'
+#!/bin/sh
+PYTHONPATH=/opt/usher-rig exec python3 -c \
+  'from usher.cli import main; main()' "$@"
+EOF
+chmod 755 /usr/local/bin/usher-mgr /usr/local/bin/usher
+
+# THE SAME RULE SHAPE tackup's enclave module writes: two fixed commands,
+# WAYLAND_DISPLAY kept for those alone.
+cat > /etc/sudoers.d/rv <<'EOF'
+Cmnd_Alias RV_WINDOWS = /usr/local/bin/usher-mgr _source-capture, \
+                        /usr/local/bin/usher-mgr _source-resume
+Defaults!RV_WINDOWS env_keep += "WAYLAND_DISPLAY"
+rvo ALL=(rva) NOPASSWD: RV_WINDOWS
+EOF
+chmod 440 /etc/sudoers.d/rv
+visudo -cf /etc/sudoers.d/rv > /dev/null 2>&1
+M SUDOERS_RC $?
+
+# AS EACH ACCOUNT, with its own runtime dir and bus, as its session has.
+AA() {
+  runuser -u "$ACC" -- env HOME=/home/$ACC XDG_RUNTIME_DIR=/run/user/$UA \
+    DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$UA/bus \
+    PATH=/usr/local/bin:/usr/bin:/bin "$@"
+}
+AO() {
+  runuser -u "$OWN" -- env HOME=/home/$OWN XDG_RUNTIME_DIR=/run/user/$UO \
+    DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$UO/bus \
+    PATH=/usr/local/bin:/usr/bin:/bin PYTHONPATH=/opt/usher-rig "$@"
+}
+
+# ============================ PHASE 1: THE ACCOUNT =========================
+R "===== phase 1: the account's display, roster and readiness units ====="
+mkdir -p /etc/rv "$RV"
+printf 'output HEADLESS-1 resolution 1280x720\n' > /etc/rv/sway.conf
+AA systemd-run --user --quiet --unit=rv-sway \
+  --setenv=WLR_BACKENDS=headless --setenv=WLR_LIBINPUT_NO_DEVICES=1 \
+  --setenv=WLR_RENDERER=pixman sway -c /etc/rv/sway.conf
+_n=0
+WD=
+while [ -z "$WD" ] && [ "$_n" -lt 60 ]; do
+  WD=$(ls -1 "/run/user/$UA" 2>/dev/null | grep -E '^wayland-[0-9]+$' \
+    | head -1)
+  _n=$((_n + 1))
+  sleep 0.5
+done
+M ACC_DISPLAY "${WD:-MISSING}"
+WDP=/run/user/$UA/$WD
+AA systemctl --user set-environment "WAYLAND_DISPLAY=$WD" \
+  XDG_CURRENT_DESKTOP=sway
+
+# HOW MANY foot WINDOWS the account's own compositor lists, or why not.
+FOOTS() {
+  AA env WAYLAND_DISPLAY="$WDP" PYTHONPATH=/opt/usher-rig python3 -c '
+from usher import toplevels
+r, why = toplevels.list_toplevels()
+print(why.replace(" ", "_") if why else
+      sum(1 for x in r if x["app_id"] == "foot"))' 2>&1 | tail -1
+}
+UNITS() {
+  _u=$(AA systemctl --user list-units --no-legend --state=active \
+    'usher-launch-*' 2>/dev/null | wc -l)
+  printf '%s' "${_u:-0}"
+}
+M TOPLEVELS "$(FOOTS)"
+
+AA env PYTHONPATH=/opt/usher-rig python3 -c '
+from usher import engine
+engine.save_roster(["foot"])'
+M ROSTER "$(AA env PYTHONPATH=/opt/usher-rig python3 -c '
+from usher import engine
+print(engine.load_roster()[0])' 2>&1 | tail -1)"
+
+# THE READINESS TARGET usher's contract names, Requiring two stand-ins the
+# rig controls: a GATE (holds the start until opened) and a PROBE (fails
+# until told the "portal" answers, retried by Restart=, as tackup's is).
+UD=/home/$ACC/.config/systemd/user
+mkdir -p "$UD"
+cat > "$UD/usher-session-ready.target" <<'EOF'
+[Unit]
+Description=rig: this account can serve its apps
+Requires=rv-gate.service rv-probe.service
+After=rv-gate.service rv-probe.service
+EOF
+cat > "$UD/rv-gate.service" <<'EOF'
+[Unit]
+Description=rig: held until the rig opens it
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'until [ -e /var/lib/rv/gate-open ]; do sleep 0.2; done'
+EOF
+cat > "$UD/rv-probe.service" <<'EOF'
+[Unit]
+Description=rig: the portal answers (a flag file stands in)
+StartLimitIntervalSec=0
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+Restart=on-failure
+RestartSec=3s
+ExecStart=/usr/bin/test -e /var/lib/rv/portal-ok
+EOF
+chown -R "$ACC:$ACC" "/home/$ACC/.config"
+AA systemctl --user daemon-reload
+
+# THE OWNER: its hook resolves the account and the socket, then sudo, as
+# tackup's does (the registry lookup is the one part stubbed).
+mkdir -p "/home/$OWN/.config/usher"
+cat > "/home/$OWN/.config/usher/source-trigger" <<'EOF'
+#!/bin/sh
+set -eu
+[ "$1" = @ACC@ ] || exit 2
+WAYLAND_DISPLAY=@WDP@
+export WAYLAND_DISPLAY
+exec sudo -n -u @ACC@ usher-mgr "_source-$2"
+EOF
+sed -i "s|@ACC@|$ACC|g; s|@WDP@|$WDP|g" \
+  "/home/$OWN/.config/usher/source-trigger"
+chmod 755 "/home/$OWN/.config/usher/source-trigger"
+chown -R "$OWN:$OWN" "/home/$OWN/.config"
+
+RESET() {
+  AA systemctl --user stop 'usher-launch-*' > /dev/null 2>&1
+  AA systemctl --user stop usher-session-ready.target rv-gate.service \
+    rv-probe.service > /dev/null 2>&1
+  AA systemctl --user reset-failed > /dev/null 2>&1
+  rm -f "$RV/gate-open"
+  touch "$RV/portal-ok"
+  sleep 1
+}
+# WHEN THE ACCOUNT'S RESUME IS IN ITS WAIT: its process is up and the
+# target's start job is queued. Echoes the seconds it took, or TIMEOUT.
+WAITING() {
+  _n=0
+  while [ "$_n" -lt 60 ]; do
+    _p=$(pgrep -u "$ACC" -f '_source-resume' 2>/dev/null | head -1)
+    _j=$(AA systemctl --user list-jobs --no-legend 2>/dev/null \
+      | grep -c 'usher-session-ready' || :)
+    if [ -n "$_p" ] && [ "${_j:-0}" -gt 0 ]; then
+      printf '%s' "$_n"
+      return 0
+    fi
+    _n=$((_n + 1))
+    sleep 0.5
+  done
+  printf 'TIMEOUT'
+}
+OWNER() { AO python3 "$SH/owner.py" "$@"; }
+SETTLE() {
+  _n=0
+  while [ "$_n" -lt 20 ] && [ "$(FOOTS)" = 0 ]; do
+    _n=$((_n + 1))
+    sleep 0.5
+  done
+  sleep 2
+}
+
+# ======================= PHASE 2: THE CHAIN, CASE BY CASE ==================
+R "===== S1 (control): no session-ready file, starts at once ====="
+RESET
+OWNER resume > "$RV/s1.out" 2>&1
+SETTLE
+M S1_OUT "$(grep '^RVO ' "$RV/s1.out" | tr '\n' '|')"
+M S1_FOOT "$(FOOTS)"
+
+mkdir -p "/home/$ACC/.config/usher"
+: > "/home/$ACC/.config/usher/session-ready"
+chown -R "$ACC:$ACC" "/home/$ACC/.config/usher"
+
+R "===== S2: wired, the gate held 4s, then ready ====="
+RESET
+OWNER resume > "$RV/s2.out" 2>&1 &
+M S2_WAITING "$(WAITING)"
+sleep 4
+touch "$RV/gate-open"
+wait
+SETTLE
+M S2_OUT "$(grep '^RVO ' "$RV/s2.out" | tr '\n' '|')"
+M S2_FOOT "$(FOOTS)"
+
+R "===== S3: the owner dies mid-wait; does the account, through sudo? ====="
+RESET
+OWNER resume > "$RV/s3.out" 2>&1 &
+M S3_WAITING "$(WAITING)"
+_op=$(pgrep -u "$OWN" -f "$SH/owner.py" | head -1)
+M S3_OWNER_PID "${_op:-NONE}"
+[ -n "$_op" ] && kill -9 "$_op"
+_n=0
+while [ "$_n" -lt 40 ] \
+    && pgrep -u "$ACC" -f '_source-resume' > /dev/null 2>&1; do
+  _n=$((_n + 1))
+  sleep 0.25
+done
+M S3_ACCOUNT_GONE_Q "$_n"
+M S3_ACCOUNT_LEFT "$(pgrep -u "$ACC" -f '_source-resume' | wc -l)"
+M S3_SUDO_LEFT "$(pgrep -x sudo | wc -l)"
+wait
+touch "$RV/gate-open"
+sleep 6
+M S3_FOOT "$(FOOTS)"
+M S3_JOURNAL "$(AA journalctl --user -q --no-pager -n 50 2>/dev/null \
+  | grep -c 'usher' || :)"
+
+R "===== S4: two resumes at once; one set of launches ====="
+RESET
+OWNER resume > "$RV/s4a.out" 2>&1 &
+OWNER resume > "$RV/s4b.out" 2>&1 &
+M S4_WAITING "$(WAITING)"
+sleep 2
+touch "$RV/gate-open"
+wait
+SETTLE
+sleep 3
+M S4_OUT_A "$(grep '^RVO ' "$RV/s4a.out" | tr '\n' '|')"
+M S4_OUT_B "$(grep '^RVO ' "$RV/s4b.out" | tr '\n' '|')"
+M S4_FOOT "$(FOOTS)"
+M S4_UNITS "$(UNITS)"
+OLOG=/home/$OWN/.local/state/usher/watch.log
+M S4_ALREADY "$(grep -c 'already running' "$OLOG" 2>/dev/null || :)"
+
+R "===== S5: the probe fails, apps start loudly, then it heals ====="
+RESET
+rm -f "$RV/portal-ok"
+touch "$RV/gate-open"
+OWNER heal > "$RV/s5.out" 2>&1 &
+_n=0
+while [ "$_n" -lt 60 ] && [ "$(FOOTS)" = 0 ]; do
+  _n=$((_n + 1))
+  sleep 0.5
+done
+M S5_EARLY_FOOT "$(FOOTS)"
+sleep 4
+touch "$RV/portal-ok"
+wait
+M S5_OUT "$(grep '^RVO ' "$RV/s5.out" | tr '\n' '|')"
+
+M OWNER_LOG "$(grep -E 'rva|healed|READY NOW|WITHOUT' \
+  "$OLOG" 2>/dev/null | tail -12 \
+  | tr '\n' '|')"
+
+# ===================== PHASE 3: THE PORTAL QUESTION ========================
+# A MEASUREMENT, not an assertion: what the colour-scheme question answers
+# with the gtk backend up, down, and arriving after the frontend.
+R "===== P: the portal, with its gtk backend up, down, and late ====="
+mkdir -p "/home/$ACC/.config/xdg-desktop-portal"
+printf '[preferred]\ndefault=gtk\n' \
+  > "/home/$ACC/.config/xdg-desktop-portal/portals.conf"
+chown -R "$ACC:$ACC" "/home/$ACC/.config"
+AA gsettings set org.gnome.desktop.interface color-scheme prefer-dark \
+  > /dev/null 2>&1
+Q() {
+  _a=$(AA busctl --user --timeout=30 call org.freedesktop.portal.Desktop \
+    /org/freedesktop/portal/desktop org.freedesktop.portal.Settings ReadOne \
+    ss org.freedesktop.appearance color-scheme 2>&1) && _r=0 || _r=$?
+  printf 'rc=%s %s' "$_r" "$(printf '%s' "$_a" | tr '\n' ' ')"
+}
+P=xdg-desktop-portal.service
+G=xdg-desktop-portal-gtk.service
+AA systemctl --user stop "$P" "$G" > /dev/null 2>&1
+M P1_BOTH_UP "$(Q)"
+M P1_GTK "$(AA systemctl --user is-active "$G")"
+AA systemctl --user stop "$P" "$G" > /dev/null 2>&1
+AA systemctl --user mask --runtime "$G" > /dev/null 2>&1
+M P2_GTK_DOWN "$(Q)"
+AA systemctl --user unmask --runtime "$G" > /dev/null 2>&1
+AA systemctl --user start "$G" > /dev/null 2>&1
+sleep 1
+M P3_GTK_LATE "$(Q)"
+AA systemctl --user restart "$P" > /dev/null 2>&1
+M P4_FRONTEND_RESTARTED "$(Q)"
+
+M RESULT done
+sync
+systemctl poweroff
