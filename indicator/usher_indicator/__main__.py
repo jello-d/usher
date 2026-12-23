@@ -347,9 +347,10 @@ def read_status():
 
 def read_held():
     """What the glyph should warn of, or None: "held" (apps wait for the
-    network), "blocked" (an account's resume could not start its apps) or
+    network), "blocked" (an account's resume could not start its apps),
+    "early" (an account's apps started before its session was ready) or
     "waiting" (an account waits for its session), in that order, since the
-    first two need the person and the last does not. From the same status
+    first three need the person and the last does not. From the same status
     file, judged by the same staleness: a stale file is a daemon that is not
     running, and a hold nobody can release is not shown as one somebody
     can."""
@@ -361,7 +362,7 @@ def read_held():
         return None
     if not isinstance(s, dict):
         return None
-    for kind in ("held", "blocked", "waiting"):
+    for kind in ("held", "blocked", "early", "waiting"):
         v = s.get(kind)
         if isinstance(v, list) and v:
             return kind
@@ -560,6 +561,11 @@ def _status_test():
             plant(dict(live, held=["x"], blocked=["titan"]))
             ck("a-network-hold-outranks-a-blocked-resume",
                read_held() == "held")
+            plant(dict(live, waiting=["titan"], early=["titan"]))
+            ck("an-early-start-outranks-a-wait", read_held() == "early")
+            plant(dict(live, early=["titan"], blocked=["titan"]))
+            ck("a-blocked-resume-outranks-an-early-start",
+               read_held() == "blocked")
             plant(live)
             ck("no-hold-field-is-not", read_held() is None)
             plant(dict(live, held="google-chrome"))
@@ -614,6 +620,10 @@ def _run():
             return ("Window placement: an account's apps COULD NOT START "
                     "(its session was not ready; `usher doctor` says why), "
                     "click to ask again")
+        if held == "early" and state != "down":
+            return ("Window placement: an account's apps STARTED BEFORE ITS "
+                    "SESSION WAS READY (`usher doctor` names any to "
+                    "restart), click to ask again and clear this")
         if held == "waiting" and state != "down":
             return ("Window placement: an account is WAITING FOR ITS "
                     "SESSION; its apps start, and are placed, once it is "

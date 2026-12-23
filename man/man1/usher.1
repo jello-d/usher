@@ -597,17 +597,27 @@ it first starts the systemd user target that file names (its first line that
 is not blank or a comment;
 .B usher-session-ready.target
 when there is none) and waits, on the manager's own job events, for that
-start to end. Reached: the apps start. Ended any other way: nothing starts,
-and why is in that account's journal. No such unit: usher says so and starts
-nothing. What the target requires is the integrator's to define. Without the
-file the resume starts at once. The request lapses after
+start to end. Reached: the apps start. Canceled, or refused because a stop is
+queued: the session is ending and nothing starts. Ended any other way, no such
+unit, or a manager that cannot be asked: the apps start anyway, loudly; after
+a failed start the account keeps watching, takes the next job that succeeds
+there as the cue to try again, and once the target is reached reports which
+apps started before it, to be restarted. What the target requires is the
+integrator's to define. Without the file the resume starts at once.
+.IP
+One resume runs at a time in an account (a lock in its runtime dir, across
+the wait and the launch); each launch is a systemd unit named for its command
+and its occurrence, so a launch asked twice is refused as already running; and
+the account looks for its caller once more right before launching. The
+request lapses after
 .BR USHER_READY_EXPIRY ,
-and ends the moment the caller closes its end of the pipe. The owner logs
-the outcome, shows a wait and a resume that could not start in the tray and in
+starting nothing, and ends the moment the caller closes its end of the pipe.
+The owner logs the outcome, shows a wait, a resume that could not start, and
+one that started without a ready session in the tray and in
 .BR "usher doctor" ,
 asks again on
 .BR "usher release" ,
-and arms place mode when a wait ends ready.
+and arms place mode when a wait ends in a launch.
 .IP
 Both verbs are internal: they are hidden from the usage text and refused by
 the

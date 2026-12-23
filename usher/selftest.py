@@ -6931,6 +6931,7 @@ def _t_session_ready(ck):
                      boom=None):
             self.load, self.active, self.jobs = load, active, list(jobs)
             self.boom, self.opened, self.closed = boom, False, False
+            self.starts = 0
 
         def open(self):
             if self.boom == "open":
@@ -6948,7 +6949,10 @@ def _t_session_ready(ck):
         def start(self, unit):
             if self.boom == "start":
                 raise R.Refused("refused")
+            if self.boom == "ending":
+                raise R.Refused("refused", R.DESTRUCTIVE)
             self.started = unit
+            self.starts += 1
             return "/job/1"
 
         def wait_job(self, timeout, cancel_fd=None):
@@ -6982,6 +6986,21 @@ def _t_session_ready(ck):
        and "journal" in _f[2])
     ck("ready-a-refused-start-is-failed-not-unreachable",
        R.wait_ready(T, _Bus(boom="start"), clock=clock)[0] == R.FAILED)
+    # THE SESSION ENDING is not a failure: a start refused as destructive
+    # (a stop is queued) or our start job canceled launches nothing
+    ck("ready-a-start-refused-as-destructive-is-ending",
+       R.wait_ready(T, _Bus(boom="ending"), clock=clock)[0] == R.ENDING)
+    ck("ready-a-canceled-start-is-ending",
+       R.wait_ready(T, _Bus(jobs=[("job", T, "canceled", "/job/1")]),
+                    clock=clock)[0] == R.ENDING)
+    # THE POLICY, as data: what launches, what is loud, what heals
+    ck("ready-policy-launches-on-failure-never-on-ending-or-expiry",
+       R.FAILED in R.LAUNCH and R.ABSENT in R.LAUNCH
+       and R.UNREACHABLE in R.LAUNCH
+       and not {R.ENDING, R.EXPIRED, R.CANCELLED} & set(R.LAUNCH)
+       and set(R.LOUD) == {R.FAILED, R.ABSENT, R.UNREACHABLE, R.EXPIRED}
+       and R.HEALS == (R.FAILED,))
+    _ready_heal_cells(ck, R, _Bus, T, clock)
     ck("ready-cancelled-when-the-owner-hangs-up",
        R.wait_ready(T, _Bus(jobs=[("cancelled", None, None)]),
                     clock=clock)[0] == R.CANCELLED)
@@ -7027,8 +7046,51 @@ def _t_session_ready(ck):
        == "unix:path=/x"
        and R.session_bus_address({"XDG_RUNTIME_DIR": "/run/user/7"})
        == "unix:path=/run/user/7/bus")
+    ck("ready-phase-line-round-trips",
+       R.parse_phase(R.phase_line(3, 1)) == (3, 1)
+       and R.parse_phase("phase launched x 0") is None
+       and R.parse_phase("phase launched 3") is None)
+    ck("ready-healed-line-round-trips",
+       R.parse_healed("a\n" + R.healed_line(R.READY, 4.25, ["x", "y"]))
+       == (R.READY, 4.2, ["x", "y"])
+       and R.parse_healed(R.healed_line(R.EXPIRED, 1, [])) ==
+       (R.EXPIRED, 1.0, []))
     _ready_account_cells(ck, R, _Bus)
+    _ready_resume_cells(ck, R)
     _ready_owner_cells(ck, R)
+    _ready_stream_cells(ck, R)
+
+
+def _ready_heal_cells(ck, R, _Bus, T, clock):
+    """wait_healed: after a failed start, the session's own jobs are the
+    cue to try again; nothing is retried on a timer."""
+    ck("heal-already-reached-is-ready",
+       R.wait_healed(T, _Bus(active="active"), clock=clock)[0] == R.READY)
+    # A FAILED JOB IS NOT A CUE, a done one is; our own start's end answers
+    _b = _Bus(jobs=[("job", "p.service", "failed", "/job/7"),
+                    ("timeout",),
+                    ("job", "p.service", "done", "/job/8"),
+                    ("job", T, "done", "/job/1")])
+    ck("heal-a-done-job-is-the-cue-and-its-start-answers",
+       R.wait_healed(T, _b, clock=clock)[0] == R.READY and _b.starts == 1)
+    _b = _Bus(jobs=[("job", "p.service", "done", "/job/8"),
+                    ("job", "q.service", "done", "/job/9"),
+                    ("job", T, "dependency", "/job/1"),
+                    ("job", "p.service", "done", "/job/10"),
+                    ("job", T, "done", "/job/1")])
+    ck("heal-one-start-at-a-time-and-a-failed-one-waits-for-a-cue",
+       R.wait_healed(T, _b, clock=clock)[0] == R.READY and _b.starts == 2)
+    ck("heal-no-cue-no-start-and-it-expires",
+       (lambda b: R.wait_healed(T, b, expiry=3, clock=clock)[0] == R.EXPIRED
+        and b.starts == 0)(_Bus(jobs=[("job", "p", "failed", "/j")] * 5)))
+    ck("heal-cancelled-on-hang-up",
+       R.wait_healed(T, _Bus(jobs=[("cancelled", None, None)]),
+                     clock=clock)[0] == R.CANCELLED)
+    ck("heal-a-session-ending-ends-it",
+       R.wait_healed(T, _Bus(jobs=[("job", "p", "done", "/j")],
+                             boom="ending"), clock=clock)[0] == R.ENDING)
+    ck("heal-unreachable-manager",
+       R.wait_healed(T, _Bus(boom="open"), clock=clock)[0] == R.UNREACHABLE)
 
 
 def _ready_account_cells(ck, R, _Bus):
@@ -7038,46 +7100,158 @@ def _ready_account_cells(ck, R, _Bus):
         with tempfile.TemporaryDirectory() as d:
             engine.SESSION_READY_FILE = os.path.join(d, "session-ready")
             _o = _capture_out(lambda: ck(
-                "ready-unwired-goes-ahead", engine.session_ready() is True))
+                "ready-unwired-goes-ahead",
+                engine.session_ready()[0] == R.UNWIRED))
             ck("ready-unwired-says-so",
                R.parse_outcome(_o)[0] == R.UNWIRED)
             open(engine.SESSION_READY_FILE, "w").write("")
             _o = _capture_out(lambda: ck(
                 "ready-wired-and-reached-goes-ahead",
                 engine.session_ready(bus=_Bus(active="active"),
-                                     cancel_fd=-1) is True))
+                                     cancel_fd=-1)[0] == R.READY))
             ck("ready-wired-reports-ready",
                R.parse_outcome(_o)[0] == R.READY)
             _e = io.StringIO()
             with contextlib.redirect_stderr(_e):
                 _o = _capture_out(lambda: ck(
-                    "ready-wired-and-failed-does-not",
+                    "ready-wired-and-failed-is-failed",
                     engine.session_ready(
                         bus=_Bus(jobs=[("job", R.DEFAULT_TARGET,
                                         "dependency", "/job/1")]),
-                        cancel_fd=-1) is False))
-            ck("ready-failed-says-why-on-both-streams",
+                        cancel_fd=-1)[0] == R.FAILED))
+            ck("ready-failed-says-it-starts-anyway-on-both-streams",
                R.parse_outcome(_o)[0] == R.FAILED
-               and "not starting this account's apps" in _e.getvalue())
-            # AND THE RESUME IT GATES starts nothing when it is not ready
-            _sr, _spawned = engine.session_ready, []
-            _rl = engine.roster_launch
-            engine.session_ready = lambda **k: False
-            engine.roster_launch = lambda *a, **k: _spawned.append(a) or 1
-            _st = engine.STATE
+               and "ANYWAY" in _e.getvalue())
+            _e, _wr = io.StringIO(), R.wait_ready
+            R.wait_ready = lambda *a, **k: (R.EXPIRED, 300.0, "slow")
             try:
-                engine.STATE = d
-                engine.save_roster(["slack"])
-                _e = io.StringIO()
                 with contextlib.redirect_stderr(_e):
-                    _rc = engine.do_source_resume()
-                ck("ready-a-resume-not-ready-starts-nothing",
-                   _rc == engine.EXIT_FAIL and not _spawned)
+                    _capture_out(lambda: engine.session_ready(
+                        bus=_Bus(), cancel_fd=-1))
             finally:
-                engine.session_ready, engine.roster_launch = _sr, _rl
-                engine.STATE = _st
+                R.wait_ready = _wr
+            ck("ready-expired-says-it-starts-nothing",
+               "not starting its apps" in _e.getvalue())
+            os.remove(engine.SESSION_READY_FILE)
+            os.mkdir(engine.SESSION_READY_FILE)
+            _e = io.StringIO()
+            with contextlib.redirect_stderr(_e):
+                _o = _capture_out(lambda: ck(
+                    "ready-an-unreadable-config-is-unreachable",
+                    engine.session_ready()[0] == R.UNREACHABLE))
+            ck("ready-unreachable-says-it-starts-anyway",
+               "ANYWAY" in _e.getvalue())
     finally:
         engine.SESSION_READY_FILE = _rf
+
+
+def _ready_resume_cells(ck, R):
+    """The resume the wait gates: what each outcome launches, the last
+    look for a hang-up, the heal wait after an early start, the lock."""
+    real = (engine.session_ready, engine._resume_launch, R.wait_healed,
+            engine.STATE, engine._stdout_fd, engine.SESSION_READY_FILE)
+    _launched, _healed = [], []
+
+    def resume(outcome, fd=None):
+        engine.session_ready = lambda **k: (outcome, 5.0, "why")
+        engine._stdout_fd = lambda: fd
+        del _launched[:], _healed[:]
+        _e = io.StringIO()
+        with contextlib.redirect_stderr(_e):
+            _o = _capture_out(lambda: _launched.append(
+                ("rc", engine.do_source_resume())))
+        return _o
+    try:
+        with tempfile.TemporaryDirectory() as d:
+            engine.STATE = d
+            engine.SESSION_READY_FILE = os.path.join(d, "session-ready")
+            open(engine.SESSION_READY_FILE, "w").write("")
+            engine.save_roster(["slack"])
+            engine._resume_launch = lambda *a: (
+                _launched.append("go") or (engine.EXIT_OK, ["slack"]))
+            R.wait_healed = lambda *a, **k: (
+                _healed.append(a[0]) or (R.READY, 7.0, "reached"))
+            for _out in (R.EXPIRED, R.ENDING, R.CANCELLED):
+                _o = resume(_out)
+                ck(f"resume-{_out}-starts-nothing-and-ends-the-phase",
+                   "go" not in _launched
+                   and R.parse_phase(_o.splitlines()[-1])
+                   == (0, engine.EXIT_FAIL) and not _healed)
+            _o = resume(R.READY)
+            ck("resume-ready-starts-and-does-not-heal",
+               "go" in _launched and not _healed
+               and R.parse_phase(_o.splitlines()[-1]) == (1, 0))
+            _o = resume(R.FAILED)
+            ck("resume-failed-starts-then-heals-and-names-them",
+               "go" in _launched and _healed == [R.DEFAULT_TARGET]
+               and R.parse_healed(_o) == (R.READY, 7.0, ["slack"])
+               and R.parse_phase(_o.splitlines()[-2]) == (1, 0))
+            resume(R.ABSENT)
+            ck("resume-absent-starts-and-has-nothing-to-heal-on",
+               "go" in _launched and not _healed)
+            # THE LAST LOOK: an owner gone while this waited starts nothing
+            _r, _w = os.pipe()
+            os.close(_r)
+            try:
+                _o = resume(R.READY, fd=_w)
+            finally:
+                os.close(_w)
+            ck("resume-an-owner-gone-at-launch-starts-nothing",
+               "go" not in _launched and ("rc", engine.EXIT_FAIL)
+               in _launched)
+            _ready_lock_cells(ck, d)
+    finally:
+        (engine.session_ready, engine._resume_launch, R.wait_healed,
+         engine.STATE, engine._stdout_fd, engine.SESSION_READY_FILE) = real
+    _ready_unit_cells(ck)
+
+
+def _ready_lock_cells(ck, d):
+    """resume_lock: a second resume waits in the kernel for the first."""
+    import threading as _th
+    _p, _got = os.path.join(d, "lock"), _th.Event()
+
+    def second():
+        with engine.resume_lock(_p):
+            _got.set()
+    with engine.resume_lock(_p):
+        _t = _th.Thread(target=second, daemon=True)
+        _t.start()
+        _waited = not _got.wait(0.3)
+    _t.join(5)
+    ck("resume-lock-holds-a-second-resume-until-the-first-ends",
+       _waited and _got.is_set())
+
+
+def _ready_unit_cells(ck):
+    """The unit a launch gets: the same launch twice is one name."""
+    _c = {}
+    _a = engine.session_unit_name(["/usr/bin/slack", "-u"], _c)
+    _b = engine.session_unit_name(["/usr/bin/slack", "-u"], _c)
+    _x = engine.session_unit_name(["/usr/bin/slack"], _c)
+    ck("unit-name-is-the-command-and-its-occurrence",
+       _a.startswith("usher-launch-slack-") and _a.endswith("-1")
+       and _b == _a[:-1] + "2" and _x != _a
+       and engine.session_unit_name(["/usr/bin/slack", "-u"], {}) == _a)
+    ck("unit-name-is-a-safe-unit-name",
+       re.fullmatch(r"[A-Za-z0-9_.-]+",
+                    engine.session_unit_name(["/x/a b;c"], {})) is not None)
+    real = (engine.shutil.which, engine.subprocess.run)
+
+    class _R:
+        returncode, stdout = 1, ""
+        stderr = "Failed to start transient service unit: Unit x already " \
+                 "exists."
+    try:
+        engine.shutil.which = lambda n: "/bin/systemd-run"
+        engine.subprocess.run = lambda *a, **k: _R()
+        _ok = engine._session_spawn(["slack"])
+        _R.stderr = "Failed: no such thing"
+        _no = engine._session_spawn(["slack"])
+    finally:
+        engine.shutil.which, engine.subprocess.run = real
+    ck("unit-already-running-is-started-not-a-failure",
+       _ok[0] and "already running" in _ok[1] and not _no[0])
 
 
 def _ready_owner_cells(ck, R):
@@ -7122,9 +7296,31 @@ def _ready_owner_cells(ck, R):
         engine.source_trigger(
             ["titan"], "resume", hook=h.name,
             run=lambda argv, **k: _Res(1, "ready failed 3.0 it broke\n"))
-        ck("ready-a-refused-resume-is-blocked-and-said",
-           engine.blocked_names() == ["titan"]
-           and any("NOT STARTED" in m and "it broke" in m for m in _logs))
+        ck("ready-a-failed-wait-is-early-not-blocked-and-said",
+           engine.early_names() == ["titan"] and not engine.blocked_names()
+           and not any("NOT STARTED" in m for m in _logs))
+        _capture_out(lambda: engine.source_trigger(
+            ["titan"], "resume", hook=h.name,
+            run=lambda argv, **k: _Res(0, "ready failed 3.0 it broke\n"
+                                          "phase launched 1 0\n"
+                                          "healed ready 4.0 slack\n")))
+        ck("ready-an-early-start-is-said-loudly",
+           any("WITHOUT A READY SESSION" in m and "it broke" in m
+               for m in _logs))
+        ck("ready-a-heal-names-what-to-restart",
+           engine.load_resumed()["titan"].get("early") == ["slack"]
+           and engine.load_resumed()["titan"].get("healed") == R.READY
+           and any("READY NOW" in m and "slack" in m for m in _logs)
+           and ("titan", None) in _hooked
+           and not any("healed ready" in m or "phase launched" in m
+                       for m in _logs))
+        engine.source_trigger(
+            ["titan"], "resume", hook=h.name,
+            run=lambda argv, **k: _Res(1, "ready expired 300.0 slow\n"))
+        ck("ready-an-expired-resume-is-blocked-and-said",
+           engine.blocked_names() == ["titan"] and not engine.early_names()
+           and engine.attention_names() == ["titan"]
+           and any("NOT STARTED" in m and "slow" in m for m in _logs))
         _seen.clear()
         _capture_out(lambda: engine.source_trigger(
             ["titan"], "capture", hook=h.name,
@@ -7160,10 +7356,14 @@ def _ready_owner_cells(ck, R):
        == ["y"]
        and engine.orphaned_waits(_w, now=99.0 + R.EXPIRY + 0.5,
                                  alive=lambda p: False) == ["x"])
-    ck("ready-cancelled-and-unwired-are-not-blocked",
-       engine.blocked_names({"a": {"outcome": R.CANCELLED},
-                             "b": {"outcome": R.UNWIRED},
-                             "c": {"outcome": R.EXPIRED}}) == ["c"])
+    _rows = {"a": {"outcome": R.CANCELLED}, "b": {"outcome": R.UNWIRED},
+             "c": {"outcome": R.EXPIRED}, "d": {"outcome": R.ENDING},
+             "e": {"outcome": R.FAILED}, "f": {"outcome": R.ABSENT},
+             "g": {"outcome": R.UNREACHABLE}, "h": {"outcome": R.READY}}
+    ck("ready-only-expired-is-blocked",
+       engine.blocked_names(_rows) == ["c"])
+    ck("ready-a-launch-without-ready-is-early",
+       engine.early_names(_rows) == ["e", "f", "g"])
     # RELEASE asks a blocked account again
     _st, _ip = engine.source_trigger, engine.ipc
     _asked = []
@@ -7186,11 +7386,59 @@ def _ready_owner_cells(ck, R):
         {"b": {"at": 0.0, "outcome": R.EXPIRED, "seconds": 300.0,
                "detail": "t was not reached"},
          "c": {"at": 0.0, "outcome": R.READY, "seconds": 2.0,
-               "detail": "t was reached"}}, now=100.0)
+               "detail": "t was reached"},
+         "d": {"at": 0.0, "outcome": R.FAILED, "seconds": 2.0,
+               "detail": "x", "healed": R.READY, "healed_after": 9.0,
+               "early": ["slack", "notion"]}}, now=100.0)
     ck("ready-doctor-reports-waits-and-outcomes",
-       [lv for lv, _m in _rep] == ["OK", "WARN", "WARN", "OK"]
-       and "waiting 10s" in _rep[0][1] and "NOT started" in _rep[2][1])
+       [lv for lv, _m in _rep] == ["OK", "WARN", "WARN", "OK", "WARN",
+                                   "WARN", "WARN"]
+       and "waiting 10s" in _rep[0][1] and "NOT started" in _rep[2][1]
+       and "started anyway" in _rep[5][1]
+       and "restart what started early: slack, notion" in _rep[6][1])
     _ready_watcher_cells(ck, R)
+
+
+def _ready_stream_cells(ck, R):
+    """A real resume is streamed: the trigger returns at the end of the
+    launch phase, and a heal said later is still heard."""
+    import threading as _th
+    _logs, _hooked, _heard = [], [], _th.Event()
+    real = (engine.logline, engine.SOURCE_WAIT_HOOK)
+    engine.logline = _logs.append
+
+    def hook(s, o):
+        _hooked.append((s, o))
+        if o is None:
+            _heard.set()
+    engine.SOURCE_WAIT_HOOK = hook
+    with tempfile.TemporaryDirectory() as d:
+        fifo, h = os.path.join(d, "go"), os.path.join(d, "hook")
+        os.mkfifo(fifo)
+        with open(h, "w") as f:
+            f.write("#!/bin/sh\necho 'ready failed 2.0 portal'\n"
+                    "echo 'phase launched 1 0'\n"
+                    f"cat {fifo} >/dev/null\n"
+                    "echo 'healed ready 6.0 slack'\n")
+        os.chmod(h, 0o755)
+        try:
+            _n = []
+            _capture_out(lambda: _n.append(engine.source_trigger(
+                ["titan"], "resume", hook=h)))
+            _before = dict(engine.load_resumed()["titan"])
+            with open(fifo, "w") as f:
+                f.write("x\n")
+            _got = _heard.wait(10)
+        finally:
+            engine.logline, engine.SOURCE_WAIT_HOOK = real
+    ck("stream-returns-at-the-phase-with-its-rc",
+       _n == [1] and _before["outcome"] == R.FAILED
+       and "healed" not in _before
+       and ("titan", (R.FAILED, 2.0, "portal")) in _hooked)
+    ck("stream-hears-the-heal-after-it-returned",
+       _got and engine.load_resumed()["titan"].get("early") == ["slack"]
+       and any("READY NOW" in m for m in _logs))
+    engine._resume_put(engine.RESUMED_FILE, "titan", None)
 
 
 def _ready_watcher_cells(ck, R):
@@ -7201,10 +7449,13 @@ def _ready_watcher_cells(ck, R):
     w = Watcher(launch=False)
     w.st["armed_at"] = 0.0
     w._source_resumed("titan", (R.READY, 0.2, "x"))
+    w._source_resumed("titan", (R.EXPIRED, 300.0, "x"))
+    w._source_resumed("titan", (R.ENDING, 30.0, "x"))
+    ck("ready-no-arm-for-an-instant-wait-or-one-that-starts-nothing",
+       w.st["armed_at"] == 0.0)
     w._source_resumed("titan", (R.FAILED, 30.0, "x"))
-    ck("ready-no-arm-for-an-instant-or-failed-wait", w.st["armed_at"] == 0.0)
-    w._source_resumed("titan", (R.READY, 30.0, "x"))
-    ck("ready-a-real-wait-arms-place-mode", w.st["armed_at"] > 0.0)
+    ck("ready-a-real-wait-that-launches-arms-place-mode",
+       w.st["armed_at"] > 0.0)
     _st, _asked = engine.source_trigger, []
     engine.source_trigger = lambda s, a, **k: _asked.append((s, a)) or 1
 

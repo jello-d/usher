@@ -484,18 +484,31 @@ timer, no polling. The contract is the target's, and the integrator defines
 what it requires:
 
 - **reached**: the account can start apps, and they start;
-- **a start that ends any other way**: it cannot; nothing is started, and
-  why is in that account's journal;
-- **no such unit**: usher says so and starts nothing.
+- **canceled, or refused because a stop is queued**: the session is
+  ending; nothing is started;
+- **a start that ends any other way**: the apps start anyway, loudly (a
+  broken requirement must not cost the person their apps), and the account
+  keeps watching: the next job that succeeds there is the cue to try the
+  target again, and once it is reached the owner's log, `usher doctor` and
+  the tray name the apps that started before it, to be restarted;
+- **no such unit**, or a manager that cannot be asked: the apps start,
+  loudly.
+
+One resume runs at a time in an account (a lock in its runtime dir, held
+across the wait and the launch), each launch is a systemd unit named for its
+command, so the same launch asked twice is refused as already running, and
+the account looks once more for its caller right before it launches.
 
 Without the file the wait is not wired and the resume starts at once, as it
-always did, saying so. The request lapses after `USHER_READY_EXPIRY`, and it
-also ends, starting nothing, the moment the session user stops waiting for
-it (the account sees its pipe close), so a resume never fires into a later,
-unrelated login. While it waits the tray shows an hourglass; a resume that
-could not start shows the warning triangle, `usher doctor` says why, and
-`usher release` (or the tray click) asks again. A wait that ends ready arms
-place mode, so the account's windows are placed however long it took.
+always did, saying so. The request lapses after `USHER_READY_EXPIRY`,
+starting nothing, and it also ends the moment the session user stops waiting
+for it (the account sees its pipe close), so a resume never fires into a
+later, unrelated login. While it waits the tray shows an hourglass; a resume
+that could not start, or one that started without a ready session, shows the
+warning triangle, `usher doctor` says why, and `usher release` (or the tray
+click) asks again, which clears it once the session is ready. A wait that
+ends in a launch arms place mode, so the account's windows are placed
+however long it took.
 
 Both verbs are hidden from the usage text and refused by the `usher` entry
 point, which is what lets a sudoers grant name a fixed command with no

@@ -1028,17 +1028,22 @@ class Watcher:
             logline(f"resume (again) error: {e}")
 
     def _source_resumed(self, src, outcome):
-        """How an account's resume wait ended (engine.SOURCE_WAIT_HOOK).
-        READY AFTER A REAL WAIT arms place mode, as a network release does:
-        that account's windows map now, and the place window may have closed
-        while it waited. Ready at once needs nothing: the caller's own place
-        window, if any, is still the right one."""
-        if outcome[0] != ready.READY or outcome[1] < READY_ARMS_AFTER:
+        """How an account's resume wait ended (engine.SOURCE_WAIT_HOOK), or
+        with None, that the wait after an early start ended (the status the
+        tray reads has changed).
+        A LAUNCH AFTER A REAL WAIT arms place mode, as a network release
+        does: that account's windows map now, and the place window may have
+        closed while it waited. One at once needs nothing: the caller's own
+        place window, if any, is still the right one."""
+        if outcome is None:
+            self._write_status()
+            return
+        if outcome[0] not in ready.LAUNCH or outcome[1] < READY_ARMS_AFTER:
             return
         with self.lock:
             self.st["armed_at"] = time.time()
-        logline(f"{src}: its session became ready after {outcome[1]:.0f}s; "
-                f"placing what it starts")
+        logline(f"{src}: its resume waited {outcome[1]:.0f}s "
+                f"({outcome[0]}); placing what it starts")
 
     # --- the place/settled clock, and what it publishes -------------------
 
@@ -1099,10 +1104,12 @@ class Watcher:
                      # tray's warning triangle; see engine.hold_for_network.
                      "held": engine.held_names(engine.load_held()),
                      # AND THE ACCOUNTS WHOSE RESUME WAITS for their session
-                     # (usher/ready.py), and those whose last resume could
-                     # not start their apps: each its own warning.
+                     # (usher/ready.py), those whose last resume could
+                     # not start their apps, and those whose apps started
+                     # before the session was ready: each its own warning.
                      "waiting": engine.waiting_names(),
-                     "blocked": engine.blocked_names()}, f)
+                     "blocked": engine.blocked_names(),
+                     "early": engine.early_names()}, f)
             os.replace(tmp, STATUS_FILE)
         except OSError:
             pass
@@ -2808,7 +2815,7 @@ class Watcher:
             except OSError:
                 pass
         if asked and not held and not self.releasing \
-                and engine.blocked_names():
+                and engine.attention_names():
             # NOTHING HELD, BUT AN ACCOUNT'S RESUME COULD NOT START: the
             # same request asks it again (engine.release_blocked).
             self.releasing = True
@@ -2847,8 +2854,8 @@ class Watcher:
     def _release_blocked_go(self):
         """The blocked-resume release's own thread."""
         try:
-            logline(f"release: asking {', '.join(engine.blocked_names())} "
-                    f"again")
+            logline(f"release: asking "
+                    f"{', '.join(engine.attention_names())} again")
             engine.release_blocked()
         except Exception as e:                           # noqa: BLE001
             logline(f"blocked resume release error: {e}")

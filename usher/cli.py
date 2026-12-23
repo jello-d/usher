@@ -75,8 +75,8 @@ VERBS = {
     "settle":          ("both", "settle now: leave new windows alone"),
     "toggle":          ("both", "flip place/settled (the tray click)"),
     "transpose":       ("both", "sweep open windows onto where they now go"),
-    "release":         ("both", "start what waits for the network; ask a "
-                                "blocked account again"),
+    "release":         ("both", "start what waits for the network; ask an "
+                                "account whose resume went wrong again"),
     "exclude":         ("both", "show the never-place rules as loaded"),
     "include":         ("both", "show the anchor rules as loaded"),
     "plugins":         ("both", "list loaded plugins"),
@@ -737,6 +737,12 @@ def _dispatch(verb, args):
             print("resume could not start: " + ", ".join(map(str, _blk))
                   + "   (`usher doctor` says why; `usher release` asks"
                   " again)")
+        _ear = s.get("early") or []
+        if _ear:
+            print("started before its session was ready: "
+                  + ", ".join(map(str, _ear))
+                  + "   (`usher doctor` names what to restart; `usher"
+                  " release` clears it)")
 
 
 def arm_plan(act, running, mode):
@@ -784,7 +790,7 @@ def _do_arm(act):
     # release arms place mode itself. A WAIT (the hourglass) needs nobody,
     # so a click then is the ordinary toggle.
     if act == "toggle" and (engine.load_held() is not None
-                            or engine.blocked_names()):
+                            or engine.attention_names()):
         return engine.do_release()
     act, msg = arm_plan(act, engine.watcher_pid(), _live_mode())
     if act == "none":

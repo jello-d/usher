@@ -32,7 +32,7 @@ from collections import Counter
 from .chrome import is_chrome, is_chrome_slot
 # CONFIG_DIR is reached through the MODULE rather than imported by value, the
 # same hazard the daemon documents for anything that can be rebound.
-from . import engine, stacking
+from . import engine, ready, stacking
 from .engine import (KB_SCHEMA, LOCAL_HOST, PLUGIN_HOOKS, STATE, TERM_KEY_RE,
                      WayfireSocket, app_of, hwdp_id, is_mux_term, live_keys,
                      load_knowledge, load_snapshot, match, mux_candidates,
@@ -268,13 +268,28 @@ def resume_report(waiting, resumed, now=None):
     for src in sorted(resumed):
         r = resumed[src]
         when = f"{(now - r.get('at', now)) / 60:.0f} min ago"
-        lvl = "WARN" if r["outcome"] in engine.RESUME_BLOCKED else "OK"
+        blocked = r["outcome"] in engine.RESUME_BLOCKED
+        early = r["outcome"] in engine.RESUME_EARLY
+        lvl = "WARN" if blocked or early else "OK"
         rows.append((lvl, f"{src}: last resume {when}: {r['outcome']} "
                           f"after {r.get('seconds', 0):.0f}s "
                           f"({r.get('detail', '')})"))
-        if lvl == "WARN":
+        if blocked:
             rows.append(("WARN", f"{src}: its apps were NOT started; "
                                  "`usher release` asks again"))
+        if early:
+            rows.append(("WARN", f"{src}: its apps were started anyway, "
+                                 "before its session said it was ready"))
+        apps = ", ".join(r.get("early") or []) or "none"
+        if early and r.get("healed") == ready.READY:
+            rows.append(("WARN", f"{src}: its session was ready "
+                                 f"{r.get('healed_after', 0):.0f}s later; "
+                                 f"restart what started early: {apps}; "
+                                 "`usher release` clears this"))
+        elif early and r.get("healed"):
+            rows.append(("WARN", f"{src}: its session never became ready "
+                                 f"({r['healed']}); started without it: "
+                                 f"{apps}"))
     return rows
 
 

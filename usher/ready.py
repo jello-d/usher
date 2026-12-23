@@ -10,12 +10,14 @@ SAYS it can serve them.
 
 THE CONTRACT (agreed with tackup 2026-12-23). In the account's systemd user
 manager, a target named by the account's `~/.config/usher/session-ready`
-(default `usher-session-ready.target`):
+(default `usher-session-ready.target`), which usher starts itself:
 
-    reached (its start job ends "done")   the account can start apps
-    a start job that ends any other way   it cannot; why is in that
-                                          account's journal
-    no such unit                          usher says so and starts nothing
+    start job "done"         the account can start apps
+    "canceled", or refused   the session is going away
+      as destructive
+    any other result         a requirement broke while the session is up:
+                             why is in that account's journal
+    no such unit             the wiring is broken
 
 usher never names what the target requires: the integrator defines it (the
 display, its environment, the portals, whatever apps need at start) and ties
@@ -27,15 +29,27 @@ waits for a target nobody installed.
 EVENTS, NOT POLLING. The manager emits JobRemoved only to a connection that
 called Subscribe (measured: `busctl wait` alone heard nothing while a unit
 started), so this holds ONE connection that subscribes and then STARTS the
-target itself (StartUnit, "replace"; tackup's suggestion), and sleeps in
-poll() until THAT job ends, the request expires, or the caller hangs up.
-Starting it is safe and is what removes every ambiguity: the integrator
-orders it after the session without ever starting the session, so before a
-lease the job simply waits, and an earlier failed start is tried again rather
-than waited out. Its result is the answer: "done" is ready, anything else is
-not. That last one is CANCEL_FD: the owner's end of our stdout pipe. When the
-owner's daemon exits or abandons the request, poll() reports POLLERR on it,
-and a request nobody is waiting for any more starts nothing.
+target itself (StartUnit; tackup's suggestion), and sleeps in poll() until
+THAT job ends, the request expires, or the caller hangs up. Starting it is
+safe and is what removes every ambiguity: the integrator orders it after the
+session without ever starting the session, so before a lease the job simply
+waits, and an earlier failed start is tried again rather than waited out.
+
+MODE "fail", NOT "replace": during a lease drop "replace" would cancel the
+target's and the portals' queued STOP jobs, leaving "ready" with no display
+(tackup, 2026-12-23). Under "fail" that start is refused instead, and a
+refusal because the transaction would be destructive, like a job ended
+"canceled", means the session is going away: ENDING.
+
+WHAT EACH OUTCOME DOES is decided here, once (LAUNCH, LOUD, HEALS), with the
+human: launch nothing only on positive evidence that starting cannot work
+(ENDING, EXPIRED, CANCELLED); otherwise launch, and be loud when it was not
+READY. After FAILED the account keeps watching (wait_healed), so the owner
+can say which apps started before the session was ready.
+
+THE CALLER HANGING UP is CANCEL_FD: the owner's end of our stdout pipe. When
+the owner's daemon exits or abandons the request, poll() reports POLLERR on
+it, and a request nobody is waiting for any more starts nothing.
 
 A LEAF: it imports nothing from the package. jeepney (pure Python) is
 imported only when a real bus is opened, so the offline checks run where it
@@ -64,12 +78,43 @@ EXPIRED = "expired"
 CANCELLED = "cancelled"
 UNREACHABLE = "unreachable"
 UNWIRED = "unwired"
-OUTCOMES = (READY, FAILED, ABSENT, EXPIRED, CANCELLED, UNREACHABLE, UNWIRED)
+ENDING = "ending"
+OUTCOMES = (READY, FAILED, ABSENT, EXPIRED, CANCELLED, UNREACHABLE, UNWIRED,
+            ENDING)
+# Start the apps on these outcomes; be loud about these; keep watching for
+# the session to become ready after these.
+LAUNCH = (READY, UNWIRED, FAILED, ABSENT, UNREACHABLE)
+LOUD = (FAILED, ABSENT, UNREACHABLE, EXPIRED)
+HEALS = (FAILED,)
+# The D-Bus error a "fail"-mode start gets when a stop job is queued.
+DESTRUCTIVE = "org.freedesktop.systemd1.TransactionIsDestructive"
 
 
 class Refused(Exception):
     """The manager would not start the target (it answered StartUnit with
-    an error), which is an answer, not an unreachable manager."""
+    an error), which is an answer, not an unreachable manager. `name` is the
+    D-Bus error name."""
+
+    def __init__(self, msg, name=""):
+        super().__init__(msg)
+        self.name = name
+
+
+def _refusal(target, e, took):
+    if getattr(e, "name", "") == DESTRUCTIVE:
+        return ENDING, took, (f"{target} could not be started: the session "
+                              f"is going away ({e})")
+    return FAILED, took, f"{target} could not be started: {e}"
+
+
+def _ended(target, result, took):
+    if result == "done":
+        return READY, took, f"{target} was reached"
+    if result == "canceled":
+        return ENDING, took, (f"{target}'s start was canceled: the session "
+                              f"is going away")
+    return FAILED, took, (f"{target}'s start ended \"{result}\"; why is in "
+                          f"this account's journal")
 
 
 def configured_target(path):
@@ -118,7 +163,7 @@ def wait_ready(target, bus, expiry=EXPIRY, cancel_fd=None,
         try:
             job = bus.start(target)
         except Refused as e:
-            return FAILED, took(), f"{target} could not be started: {e}"
+            return _refusal(target, e, took())
         while True:
             left = expiry - (clock() - t0)
             if left <= 0:
@@ -129,11 +174,62 @@ def wait_ready(target, bus, expiry=EXPIRY, cancel_fd=None,
                 return CANCELLED, took(), "the owner stopped waiting"
             if ev[0] != "job" or ev[3] != job:
                 continue
-            if ev[2] == "done":
-                return READY, took(), f"{target} was reached"
-            return FAILED, took(), (f"{target}'s start ended "
-                                    f"\"{ev[2]}\"; why is in this "
-                                    f"account's journal")
+            return _ended(target, ev[2], took())
+    except Exception as e:                                 # noqa: BLE001
+        return UNREACHABLE, took(), f"the user manager stopped answering: {e}"
+    finally:
+        try:
+            bus.close()
+        except Exception:                                  # noqa: BLE001
+            pass
+
+
+def wait_healed(target, bus, expiry=EXPIRY, cancel_fd=None,
+                clock=time.monotonic):
+    """After a FAILED start, wait for the session to become ready after all.
+    (outcome, seconds, detail): READY once the target is reached, else
+    EXPIRED, CANCELLED, ENDING or UNREACHABLE.
+
+    STILL EVENTS: a failed requirement that comes back (a portal restarted
+    by its own Restart=) ends a job of its own, "done". Each such job is the
+    cue to start the target again; nothing is retried on a timer, and a job
+    that did not succeed is not a cue."""
+    t0 = clock()
+
+    def took():
+        return round(clock() - t0, 1)
+    try:
+        bus.open()
+    except Exception as e:                                 # noqa: BLE001
+        return UNREACHABLE, took(), f"cannot reach the user manager: {e}"
+    try:
+        if bus.active_state(target) == "active":
+            return READY, took(), f"{target} was reached"
+        pending = None
+        while True:
+            left = expiry - (clock() - t0)
+            if left <= 0:
+                return EXPIRED, took(), (f"{target} was not reached in "
+                                         f"{expiry:.0f}s")
+            ev = bus.wait_job(left, cancel_fd)
+            if ev[0] == "cancelled":
+                return CANCELLED, took(), "the owner stopped waiting"
+            if ev[0] != "job":
+                continue
+            if pending is not None and ev[3] == pending:
+                pending = None
+                if ev[2] == "done":
+                    return READY, took(), f"{target} was reached"
+                if ev[2] == "canceled":
+                    return _ended(target, ev[2], took())
+                continue
+            if ev[2] == "done" and pending is None:
+                try:
+                    pending = bus.start(target)
+                except Refused as e:
+                    out = _refusal(target, e, took())
+                    if out[0] == ENDING:
+                        return out
     except Exception as e:                                 # noqa: BLE001
         return UNREACHABLE, took(), f"the user manager stopped answering: {e}"
     finally:
@@ -200,11 +296,16 @@ class JeepneyBus:
                           "ss", (UNIT_IFACE, name))[0][1]
 
     def start(self, unit):
-        try:
-            return self._call(MANAGER_PATH, MANAGER_IFACE, "StartUnit", "ss",
-                              (unit, "replace"))[0]
-        except RuntimeError as e:
-            raise Refused(str(e)) from None
+        from jeepney import DBusAddress, HeaderFields, new_method_call
+        addr = DBusAddress(MANAGER_PATH, bus_name=SYSTEMD,
+                           interface=MANAGER_IFACE)
+        r = self.conn.send_and_get_reply(
+            new_method_call(addr, "StartUnit", "ss", (unit, "fail")),
+            timeout=10)
+        if r.header.message_type.name == "error":
+            raise Refused(" ".join(map(str, r.body)) or "refused",
+                          r.header.fields.get(HeaderFields.error_name, ""))
+        return r.body[0]
 
     def load_state(self, unit):
         return self._prop(unit, "LoadState")
@@ -250,6 +351,49 @@ class JeepneyBus:
                 pass
         if self.conn is not None:
             self.conn.close()
+
+
+def healed_line(outcome, seconds, early):
+    """The machine line after a heal wait: `healed <outcome> <seconds>
+    <app,app,...>`, the apps that were started before the session was
+    ready. PURE."""
+    return f"healed {outcome} {seconds:.1f} {','.join(early) or '-'}"
+
+
+def parse_healed(text):
+    """(outcome, seconds, [apps]) from a resume's stdout, or None. PURE."""
+    got = None
+    for ln in (text or "").splitlines():
+        w = ln.split()
+        if len(w) == 4 and w[0] == "healed" and w[1] in OUTCOMES:
+            try:
+                got = (w[1], float(w[2]),
+                       [] if w[3] == "-" else w[3].split(","))
+            except ValueError:
+                continue
+    return got
+
+
+# THE LAUNCH PHASE'S END, so the owner can stop waiting on a resume that
+# goes on watching (wait_healed): `phase launched <n> <rc>`, the number of
+# apps it asked for and the exit code the resume would have had then.
+PHASE_WORD = "phase"
+
+
+def phase_line(n, rc):
+    """The line that ends a resume's launch phase. PURE."""
+    return f"{PHASE_WORD} launched {n} {rc}"
+
+
+def parse_phase(line):
+    """(n, rc) from one line, or None. PURE."""
+    w = (line or "").split()
+    if len(w) == 4 and w[:2] == [PHASE_WORD, "launched"]:
+        try:
+            return int(w[2]), int(w[3])
+        except ValueError:
+            return None
+    return None
 
 
 def outcome_line(outcome, seconds, detail):

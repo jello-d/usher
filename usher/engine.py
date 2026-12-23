@@ -8350,10 +8350,13 @@ def source_trigger(sources, action, run=None, hook=None, windows=None,
 # shows both; a restarted daemon asks again for a wait its predecessor
 # was holding.
 # (WAITING_FILE and RESUMED_FILE are with the other runtime files.)
-# The outcomes that mean the account's apps were NOT started and somebody
-# should know: CANCELLED is the owner's own doing and UNWIRED starts anyway.
-RESUME_BLOCKED = (ready.FAILED, ready.ABSENT, ready.EXPIRED,
-                  ready.UNREACHABLE)
+# The outcomes somebody should know of (ready.LOUD), in two kinds:
+# BLOCKED, the apps were NOT started (asking again waits again), and EARLY,
+# they were started without the session saying it was ready (and after a
+# heal, which ones should be restarted). CANCELLED is the owner's own doing,
+# ENDING the session's, and UNWIRED starts as resumes always did.
+RESUME_BLOCKED = tuple(o for o in ready.LOUD if o not in ready.LAUNCH)
+RESUME_EARLY = tuple(o for o in ready.LOUD if o in ready.LAUNCH)
 # A wait is shown only past this, so a session that is already ready does
 # not flash the tray for the second the question takes.
 WAIT_SHOWN_AFTER = 2.0
@@ -8395,6 +8398,20 @@ def note_resumed(src, outcome):
                                     "detail": outcome[2]})
 
 
+def note_healed(src, healed):
+    """Add to `src`'s last resume how the wait after an early start ended:
+    (outcome, seconds, [apps started early]). A row that is gone (a newer
+    resume replaced it and was itself cleared) is left gone."""
+    with _RESUME_LOCK:
+        d = json_object(RESUMED_FILE) or {}
+        row = d.get(src)
+        if not isinstance(row, dict):
+            return
+        row.update({"healed": healed[0], "healed_after": healed[1],
+                    "early": list(healed[2])})
+        write_json(RESUMED_FILE, json.dumps(d, sort_keys=True))
+
+
 def _rows_of(path):
     d = json_object(path) or {}
     return {k: v for k, v in d.items()
@@ -8429,6 +8446,21 @@ def blocked_names(resumed=None):
                   if v["outcome"] in RESUME_BLOCKED)
 
 
+def early_names(resumed=None):
+    """The accounts whose apps started before their session said it was
+    ready (RESUME_EARLY). Asking again clears it: a ready session then
+    reports READY and starts nothing twice."""
+    r = load_resumed() if resumed is None else resumed
+    return sorted(k for k, v in r.items()
+                  if v["outcome"] in RESUME_EARLY)
+
+
+def attention_names():
+    """Every account a release asks again: blocked, then early."""
+    r = load_resumed()
+    return sorted(set(blocked_names(r)) | set(early_names(r)))
+
+
 def orphaned_waits(waiting=None, now=None, alive=None):
     """The accounts a DEAD process was waiting on, within the expiry: a
     daemon that restarted mid-wait asks these again. The account's waiter
@@ -8460,10 +8492,13 @@ def _trigger_one(src, action, path, run, views, windows):
     if resume:
         mark_waiting(src, os.getpid())
     try:
-        r = (subprocess.run if run is None else run)(
-            [path, src, action], capture_output=True, text=True,
-            timeout=(ready.EXPIRY + SOURCE_RESUME_MARGIN if resume
-                     else SOURCE_TRIGGER_TIMEOUT), input=_in)
+        if resume and run is None:
+            r = _stream_resume(src, [path, src, action], _in)
+        else:
+            r = (subprocess.run if run is None else run)(
+                [path, src, action], capture_output=True, text=True,
+                timeout=(ready.EXPIRY + SOURCE_RESUME_MARGIN if resume
+                         else SOURCE_TRIGGER_TIMEOUT), input=_in)
     finally:
         if resume:
             mark_waiting(src, None)
@@ -8478,15 +8513,24 @@ def _trigger_one(src, action, path, run, views, windows):
                 _hook(src, _ro)
             except Exception as e:                             # noqa: BLE001
                 logline(f"resume hook for {src} failed: {e}")
+    # A HEAL IN WHAT CAME BACK: only from an injected run, which returns
+    # the whole output at once (a streamed one hears it on its own thread).
+    _h = ready.parse_healed(r.stdout) if _ro else None
+    if _h:
+        source_healed(src, _h)
     if r.returncode != 0:
-        if _ro:
+        if _ro and _ro[0] not in ready.LAUNCH:
             logline(f"  {src} {action}: NOT STARTED, its session "
                     f"{_ro[0]} after {_ro[1]:.0f}s: {_ro[2][:140]}")
         logline(f"source-trigger {action} for {src} refused (rc "
                 f"{r.returncode}): {(r.stderr or '').strip()[:160]}")
         return 0
     _announce(f"asked {src} to {action}")
-    if _ro and _ro[0] != ready.UNWIRED:
+    if _ro and _ro[0] in RESUME_EARLY:
+        logline(f"  {src} {action}: STARTED WITHOUT A READY SESSION "
+                f"({_ro[0]} after {_ro[1]:.0f}s: {_ro[2][:110]}); "
+                f"watching for it to become ready")
+    elif _ro and _ro[0] != ready.UNWIRED:
         logline(f"  {src} {action}: its session was ready after "
                 f"{_ro[1]:.1f}s ({_ro[2][:120]})")
     elif _ro:
@@ -8548,6 +8592,84 @@ def _trigger_one(src, action, path, run, views, windows):
     return 1
 
 
+def _stream_resume(src, argv, _in):
+    """Run a resume and return at the end of its LAUNCH PHASE (the account's
+    `phase launched <n> <rc>` line) or its exit, as a CompletedProcess with
+    what it said so far and the phase's rc. What it says after the phase
+    (the heal wait's `healed` line) is read on a thread and handed to
+    source_healed. The whole run is bounded: past twice the expiry plus the
+    margin it is killed, which also ends a heal wait nobody hears.
+
+    Closing our end is the account's cancel (ready.cancelled), so a daemon
+    that exits mid-wait stops the account's wait with it."""
+    p = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                         stderr=subprocess.PIPE, text=True)
+    killer = threading.Timer(2 * ready.EXPIRY + SOURCE_RESUME_MARGIN,
+                             p.kill)
+    killer.daemon = True
+    killer.start()
+    err = []
+    et = threading.Thread(target=lambda: err.extend(p.stderr), daemon=True)
+    et.start()
+    try:
+        p.stdin.write(_in)
+        p.stdin.close()
+    except OSError:
+        pass
+    out, phase = [], None
+    for ln in p.stdout:
+        out.append(ln)
+        phase = ready.parse_phase(ln)
+        if phase:
+            break
+    if phase is None:
+        p.wait()
+        killer.cancel()
+        et.join()
+        return subprocess.CompletedProcess(argv, p.returncode,
+                                           "".join(out), "".join(err))
+    # STILL RUNNING (a heal wait), or about to exit: what it printed on
+    # stderr before the phase line is in the pipe already, so a moment is
+    # enough to have it for the log.
+    et.join(0.5)
+
+    def rest():
+        more = list(p.stdout)
+        p.wait()
+        killer.cancel()
+        h = ready.parse_healed("".join(more))
+        if h:
+            source_healed(src, h)
+    threading.Thread(target=rest, daemon=True).start()
+    return subprocess.CompletedProcess(argv, phase[1], "".join(out),
+                                       "".join(err))
+
+
+def source_healed(src, h):
+    """An account whose apps started early reports how the wait after it
+    ended: record it, and say loudly which apps came up before the session
+    was ready (they may have read it wrong for good: restarting them is
+    what fixes that)."""
+    try:
+        note_healed(src, h)
+    except OSError as e:
+        logline(f"cannot record how {src}'s session wait ended: {e}")
+    apps = ", ".join(h[2]) or "nothing"
+    if h[0] == ready.READY:
+        logline(f"{src}: ITS SESSION IS READY NOW, {h[1]:.0f}s after its "
+                f"apps were started; started before it was: {apps}. "
+                f"Restart those; `usher release` clears this")
+    else:
+        logline(f"{src}: its session did not become ready ({h[0]} after "
+                f"{h[1]:.0f}s); started without it: {apps}")
+    _hook = SOURCE_WAIT_HOOK
+    if _hook is not None:
+        try:
+            _hook(src, None)
+        except Exception as e:                                 # noqa: BLE001
+            logline(f"resume hook for {src} failed: {e}")
+
+
 def relay_lines(lines):
     """A source's stdout as it is relayed into the log: the `rekey` pairs
     as ONE count line, everything else as it came. PURE.
@@ -8563,7 +8685,9 @@ def relay_lines(lines):
     # THE READINESS LINE is said once, in words, by _trigger_one
     out = [ln for ln in lines
            if ln.split(None, 1)[:1] != [SOURCE_REKEY_WORD]
-           and ready.parse_outcome(ln) is None]
+           and ready.parse_outcome(ln) is None
+           and ready.parse_phase(ln) is None
+           and ready.parse_healed(ln) is None]
     if rk:
         out.append(f"{len(rk)} {SOURCE_REKEY_WORD} pair(s)")
     return out
@@ -8913,6 +9037,7 @@ def roster_launch(apps, live, spawn=None, windows=None, seen=None):
     global _SESSION_LAUNCH, _SPAWN_WATCH
     watch = [] if spawn is None else None
     if watch is not None:
+        _SESSION_UNITS.clear()
         _SESSION_LAUNCH = True
         _SPAWN_WATCH = _spawn_watched(watch)
     # ONE SNAPSHOT OF THE REGISTRY, used for both the loop and the claim,
@@ -9020,16 +9145,40 @@ def _session_spawn(argv):
     runner = shutil.which("systemd-run")
     if not runner:
         return False, "systemd-run is not installed"
+    unit = session_unit_name(argv, _SESSION_UNITS)
     try:
         r = subprocess.run(
-            [runner, "--user", "--quiet", "--collect", "--"] + list(argv),
+            [runner, "--user", "--quiet", "--collect", f"--unit={unit}",
+             "--"] + list(argv),
             capture_output=True, text=True, timeout=20, env=_session_env())
     except Exception as e:                                     # noqa: BLE001
         return False, f"systemd-run could not run: {e}"
+    if r.returncode != 0 and "already" in (r.stderr or ""):
+        # THE SAME LAUNCH IS STILL RUNNING (an earlier resume's): systemd
+        # refuses the name, which is the duplicate refused, not a failure.
+        # Reported as done so nothing falls back to a direct start.
+        return True, f"already running as {unit}"
     if r.returncode != 0:
         return False, (f"systemd-run rc={r.returncode}: "
                        f"{(r.stderr or '').strip()[:140]}")
     return True, "started in this account's own session"
+
+
+# THE UNIT NAME A LAUNCH GETS, so the same launch asked for twice is one
+# unit: the command's digest and its occurrence in this resume (two windows
+# of one command are two units). Counted per resume (reset when armed).
+_SESSION_UNITS = {}
+
+
+def session_unit_name(argv, counts):
+    """`usher-launch-<command>-<digest>-<n>`, the n-th launch of this exact
+    argv in this resume. PURE but for `counts`, which it advances."""
+    key = "\0".join(argv)
+    counts[key] = counts.get(key, 0) + 1
+    base = re.sub(r"[^A-Za-z0-9_.-]", "_",
+                  os.path.basename(argv[0]) if argv else "app")[:40]
+    dig = hashlib.sha256(key.encode()).hexdigest()[:10]
+    return f"usher-launch-{base}-{dig}-{counts[key]}"
 
 
 def app_spawn(argv, watch=None, env=None):
@@ -9294,11 +9443,34 @@ def do_source_resume():
         return EXIT_OK
     # READ NOW, before any wait: the owner wrote it and closed it.
     _stdin = _read_stdin()
-    # NOT UNTIL THE SESSION CAN SERVE THEM (usher/ready.py): a login's
-    # resume raced this account's portal backend, and an app that asks the
-    # portal once at startup came up wrong for the whole session.
-    if not session_ready():
-        return EXIT_FAIL
+    # ONE RESUME AT A TIME IN THIS ACCOUNT, across the wait AND the launch:
+    # a restarted owner asks again while the old request may still be here,
+    # and two that both saw the session ready would both find the apps
+    # missing (neither has mapped yet) and both start them.
+    with resume_lock():
+        out = session_ready()
+        if out[0] not in ready.LAUNCH:
+            print(ready.phase_line(0, EXIT_FAIL), flush=True)
+            return EXIT_FAIL
+        # AND THE OWNER MUST STILL BE THERE: a request it abandoned while
+        # this waited (or queued for the lock) starts nothing.
+        if ready.cancelled(_stdout_fd()):
+            return EXIT_FAIL
+        rc, early = _resume_launch(apps, _as, _stdin)
+        print(ready.phase_line(len(early), rc), flush=True)
+    # AFTER A LOUD LAUNCH, KEEP WATCHING (ready.wait_healed), outside the
+    # lock so a later resume is not held up by it: when the session becomes
+    # ready after all, the owner can say which apps started too early.
+    if out[0] in ready.HEALS and early:
+        h = ready.wait_healed(_session_target(), ready.JeepneyBus(),
+                              cancel_fd=_stdout_fd())
+        print(ready.healed_line(h[0], h[1], early), flush=True)
+    return rc
+
+
+def _resume_launch(apps, _as, _stdin):
+    """The launch half of do_source_resume: (exit code, the app-ids it
+    found missing and asked for)."""
     # LIVENESS IS REQUIRED, NOT OPTIONAL. Without it we cannot tell a cold
     # start from a second trigger, and starting a second copy of everything is
     # worse than starting nothing: this is the only path here that acts.
@@ -9306,7 +9478,7 @@ def do_source_resume():
     if lwhy:
         print(f"usher: cannot see which of this account's apps are already "
               f"running, so it is not starting any: {lwhy}", file=sys.stderr)
-        return EXIT_CANNOT
+        return EXIT_CANNOT, []
     live = [r["app_id"] for r in rows if r["app_id"]]
     # THE PER-WINDOW ROWS, which is what brings a TERMINAL back rather than a
     # bare shell at $HOME. Absent from a roster written before they existed,
@@ -9324,55 +9496,93 @@ def do_source_resume():
     if not want and not wins:
         print(f"usher: all {len(apps)} remembered app(s) are already "
               f"running{_as}")
-        return EXIT_OK
+        return EXIT_OK, []
     n = roster_launch(apps, live, windows=wins, seen=seen)
     # EACH OWED APP IS ASKED FOR ONCE (roster_carry).
     roster_mark_offered()
     if not want and not n:
         print(f"usher: all {len(apps)} remembered app(s) are already "
               f"running{_as}")
-        return EXIT_OK
+        return EXIT_OK, []
     print(f"usher: made {n} launch(es) for {len(want)} missing app(s)"
           + ((": " + " ".join(want)) if want else "")
           + (f", from {len(wins)} remembered window(s)" if wins else "")
           + _as)
-    return EXIT_OK if n else EXIT_FAIL
+    # WHAT WAS STARTED, for the heal report: the apps found missing, or
+    # (a per-window launch with every app up) the count of windows.
+    early = (list(want) or [f"{n}-window(s)"]) if n else []
+    return (EXIT_OK if n else EXIT_FAIL), early
+
+
+def _stdout_fd():
+    """stdout's descriptor (the owner's pipe), or None when it has none (a
+    test's capture): nothing to poll for a hang-up then."""
+    try:
+        return sys.stdout.fileno()
+    except (AttributeError, OSError, ValueError):
+        return None
 
 
 SESSION_READY_FILE = config_path("session-ready")
 
 
+def _session_target():
+    """The configured readiness target, or None (unwired). Raises OSError
+    on an unreadable file."""
+    return ready.configured_target(SESSION_READY_FILE)
+
+
 def session_ready(bus=None, cancel_fd=None):
-    """Wait until this account's session can start apps (usher/ready.py),
-    and say how it went on the owner's log: one machine line
-    (`ready <outcome> <seconds> <detail>`, which the owner records) and, when
-    it is not ready, why on stderr. True to go ahead.
+    """Wait until this account's session can start apps (usher/ready.py).
+    Returns (outcome, seconds, detail); the caller starts the apps when the
+    outcome is in ready.LAUNCH. Says how it went on the owner's log: one
+    machine line (`ready <outcome> <seconds> <detail>`, which the owner
+    records) and, for a LOUD outcome, why on stderr.
 
     UNWIRED (no session-ready file) goes ahead at once, as resumes always
-    did, and says so: the integrator ships the file with the target."""
+    did, and says so: the integrator ships the file with the target. An
+    UNREADABLE file is wiring that is broken: the apps start, loudly."""
     try:
-        target = ready.configured_target(SESSION_READY_FILE)
+        target = _session_target()
     except OSError as e:
-        why = f"cannot read {SESSION_READY_FILE}: {e}"
-        print(ready.outcome_line(ready.UNREACHABLE, 0.0, why))
-        print(f"usher: not starting this account's apps: {why}",
-              file=sys.stderr)
-        return False
-    if target is None:
-        print(ready.outcome_line(ready.UNWIRED, 0.0,
-                                 f"no {SESSION_READY_FILE}: starting at "
-                                 f"once"))
-        return True
-    out, secs, why = ready.wait_ready(
-        target, bus or ready.JeepneyBus(),
-        cancel_fd=(sys.stdout.fileno() if cancel_fd is None
-                   else cancel_fd))
-    print(ready.outcome_line(out, secs, why), flush=True)
-    if out == ready.READY:
-        return True
-    print(f"usher: not starting this account's apps: {why}",
-          file=sys.stderr)
-    return False
+        res = (ready.UNREACHABLE, 0.0,
+               f"cannot read {SESSION_READY_FILE}: {e}")
+    else:
+        if target is None:
+            res = (ready.UNWIRED, 0.0,
+                   f"no {SESSION_READY_FILE}: starting at once")
+        else:
+            res = ready.wait_ready(
+                target, bus or ready.JeepneyBus(),
+                cancel_fd=(_stdout_fd() if cancel_fd is None
+                           else cancel_fd))
+    print(ready.outcome_line(*res), flush=True)
+    if res[0] in ready.LOUD:
+        what = ("STARTING THIS ACCOUNT'S APPS ANYWAY"
+                if res[0] in ready.LAUNCH else "not starting its apps")
+        print(f"usher: {what}: {res[2]}", file=sys.stderr)
+    return res
+
+
+RESUME_LOCK_NAME = "usher-resume.lock"
+
+
+@contextlib.contextmanager
+def resume_lock(path=None):
+    """Hold this account's resume lock (flock, in its runtime dir) for the
+    block. A second resume WAITS for it in the kernel (no polling), and
+    then finds the first one's launches already running (see
+    _session_spawn's unit names), so it starts nothing twice."""
+    import fcntl
+    if path is None:
+        rt = _session_env().get("XDG_RUNTIME_DIR") or STATE
+        path = os.path.join(rt, RESUME_LOCK_NAME)
+    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
 
 
 def launch_missing(snap=None, force=False):
@@ -9705,11 +9915,12 @@ def release_held(launch=None):
 
 
 def release_blocked():
-    """Ask again each account whose last resume could not start its apps
-    (blocked_names). The number that accepted. A new ask WAITS AGAIN for
-    that account's session: it never starts apps into one that is not
-    ready, which is what the wait exists to prevent."""
-    srcs = blocked_names()
+    """Ask again each account whose last resume went wrong
+    (attention_names). The number that accepted. A new ask WAITS AGAIN for
+    that account's session, and a session ready by now reports READY,
+    which clears the warning; what is already running is not started
+    twice."""
+    srcs = attention_names()
     if not srcs:
         return 0
     try:
@@ -9723,14 +9934,14 @@ def release_blocked():
 
 def do_release():
     """`usher release`: start what is held for the network, now, and ask
-    again any account whose resume could not start (release_blocked). The
+    again any account whose resume went wrong (release_blocked). The
     daemon does it if one runs, since it also arms place mode for the
     windows that arrive; with none, it is done here."""
     h = load_held()
-    blocked = blocked_names()
+    blocked = attention_names()
     if h is None and not blocked:
         print("usher: nothing is held for the network, and no account's "
-              "resume is blocked")
+              "resume needs asking again")
         return EXIT_OK
     if h is None:
         names = ", ".join(blocked)
