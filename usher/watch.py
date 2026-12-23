@@ -204,11 +204,13 @@ DOCK_HOLD = engine.DOCK_HOLD
 # Bounded: past this many seconds after the re-place it is done whatever is
 # pending, and for this long after it our own cross-output moves keep it.
 FOCUS_BACK_CAP = 30.0
-# STACKING (z-order), when the compositor can report it (usher/stacking.py):
-# read every capture tick outside a display change. Without the facility it
-# is asked again this often, so a plugin loaded later is found; each change
-# of answer is logged once.
+# STACKING (z-order), when the compositor can report it (usher/stacking.py).
+# A plugin that sends stacking events is read in full only this often, as a
+# safety net for a missed event; one that does not is read every capture
+# tick. Without the facility it is asked again this often too, so a plugin
+# loaded later is found. Each change of answer is logged once.
 STACK_RETRY = 60.0
+STACK_SAFETY = 60.0
 # While a display change is in force the capture loop looks for hwdp's
 # request (and the grid a waiting re-place needs) this often, not once a
 # second (_nap).
@@ -681,6 +683,10 @@ class Watcher:
         self.stack_owed = None
         self.stack_have = None
         self.stack_retry = 0.0
+        # whether the plugin sends stacking events, and when the next full
+        # read is due (0: at the next tick)
+        self.stack_edge = False
+        self.stack_due = 0.0
         # THE WINDOW A DRAG HOLDS: the focused view at the moment `move` or
         # `resize` switched on. Focus itself cannot answer during the drag,
         # since the grab CLEARS it (a `view-focused` with no view follows the
@@ -848,7 +854,7 @@ class Watcher:
         self._init_layout()
         watch = connect()
         subscribe(watch, sorted(KNOWLEDGE_TRIGGERS | PLACE_EVENTS
-                                | PIN_EVENTS))
+                                | PIN_EVENTS | {stacking.EVENT}))
         print(f"usher-mgr: {len(self.kb)} known windows; watching",
               flush=True)
         logline(f"watching, {len(self.kb)} known windows")
@@ -3273,8 +3279,11 @@ class Watcher:
         now = time.time()
         if self.stack_have is False and now < self.stack_retry:
             return
+        with self.lock:
+            if self.stack_have and self.stack_edge and now < self.stack_due:
+                return
         try:
-            w = stacking.read(sock)
+            w, edge = stacking.read(sock)
         except Exception as e:                             # noqa: BLE001
             if self.stack_have is not False:
                 if isinstance(e, stacking.Absent):
@@ -3289,13 +3298,38 @@ class Watcher:
             with self.lock:
                 self.stack_last = None
             return
-        if self.stack_have is not True:
+        if self.stack_have is not True or self.stack_edge != edge:
+            how = ("as it changes" if edge else
+                   "polled each second: the plugin sends no events")
             logline(f"stacking: the compositor reports it "
-                    f"({stacking.describe(w)}); a display change puts it "
-                    f"back")
+                    f"({stacking.describe(w)}, {how}); a display change "
+                    f"puts it back")
         self.stack_have = True
         with self.lock:
+            self.stack_edge = edge
+            self.stack_due = now + STACK_SAFETY
             self.stack_last = (now, w)
+
+    def _stacking_changed(self, msg):
+        """One workspace set's new order, from the plugin's event: folded
+        into the last reading, so the order a change freezes is never older
+        than the last restack. Event thread.
+
+        NOT DURING A DISPLAY CHANGE: the events then report the collapse as
+        it happens (windows landing on the surviving panel), which is the
+        order the re-place means to undo. They are dropped, and a full read
+        is asked for once the change is over, since the sets have moved.
+        Nor before the first full read: there is nothing to fold it into,
+        so that read is asked for instead."""
+        e = stacking.parse_event(msg)
+        if e is None:
+            return
+        with self.lock:
+            if self._in_transition() or self.stack_last is None:
+                self.stack_due = 0.0
+                return
+            self.stack_last = (time.time(),
+                               stacking.merge(self.stack_last[1], e))
 
     def _freeze_stacking(self):
         """Keep the stacking order from before the display change now
@@ -3305,6 +3339,8 @@ class Watcher:
         with self.lock:
             last = self.stack_last
             self.stack_frozen = last
+            # the sets move in a change: read them whole once it is over
+            self.stack_due = 0.0
         if last is not None:
             logline(f"stacking before the change: "
                     f"{stacking.describe(last[1])}, read "
@@ -4096,6 +4132,9 @@ class Watcher:
 
     def _on_event(self, msg):
         ev = msg.get("event", "")
+        if ev == stacking.EVENT:
+            self._stacking_changed(msg)
+            return
         v = msg.get("view", {}) or {}
         if ev == "plugin-activation-state-changed":
             # PER OUTPUT, NOT PER NAME: `move` is one instance per output,

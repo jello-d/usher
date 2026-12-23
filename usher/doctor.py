@@ -865,7 +865,7 @@ def _doctor_stacking(out, sock):
     (usher/stacking.py). Its absence is a degraded feature, not a fault:
     stock wayfire has no such facility."""
     try:
-        w = stacking.read(sock)
+        w, edge = stacking.read(sock)
     except stacking.Absent:
         out("  stacking     not available (wayfire-mods' `stacking` plugin is"
             " not loaded):")
@@ -877,6 +877,9 @@ def _doctor_stacking(out, sock):
         return
     out(f"  stacking     {stacking.describe(w)}; a display change puts it"
         " back")
+    out("               " + ("sent as it changes" if edge else
+                             "polled each second (this plugin sends no"
+                             " events)"))
 
 
 def do_doctor():

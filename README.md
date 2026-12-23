@@ -606,17 +606,18 @@ is also fitted to the panel's WORK AREA, which the compositor computes net of
 the bars, so their heights at each panel's DPI need no configuration.
 `usher doctor` lists any window that cannot be seen.
 
-**The stacking order comes back too, where the compositor can say what it
-is.** A re-place moves windows one at a time and each move puts its window
-on top, so after a dock or undock the stack would be in the order usher moved
-them. With wayfire-mods' `stacking` plugin loaded, usher reads the order
-every second while the desk is settled, keeps the reading from just before a
-display change, and puts it back in one request after the re-place and after
+**The stacking order comes back too, where the compositor can say what it is.**
+A re-place moves windows one at a time and each move puts its window on top, so
+after a dock or undock the stack would be in the order usher moved them. With
+wayfire-mods' `stacking` plugin loaded, usher follows the order as it changes
+(the plugin sends an event for each panel whose stack changed; an older plugin
+without events is read every second instead), keeps the order from just before
+a display change, and puts it back in one request after the re-place and after
 focus is given back (it never moves focus). When an undock collapses several
-panels onto one, each panel's windows stay together in their own order, and
-the panel holding focus goes on top. Stock wayfire cannot report the order,
-so without the plugin usher says so once in its log and `usher doctor`, and
-leaves the stack as the re-place made it.
+panels onto one, each panel's windows stay together in their own order, and the
+panel holding focus goes on top. Stock wayfire cannot report the order, so
+without the plugin usher says so once in its log and `usher doctor`, and leaves
+the stack as the re-place made it.
 
 **No map means no seeding**, which is the opt-out: with no hwdp, no surfaces
 file for this desk, or an unreadable one, usher behaves exactly as it did

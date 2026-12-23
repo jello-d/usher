@@ -18415,13 +18415,34 @@ def _t_stacking(ck):
         {"index": 1, "output-id": 1, "output": "eDP-1",
          "views": [3, 4, True, 4]},
         {"index": 2, "output-id": None, "output": None, "views": [7, 8]},
-        "junk"]}
+        {"output": "DP-9", "views": [9]}, "junk"]}
     # THE READ: bottom to top per set, a parked set's output None, a bool
-    # or repeated id dropped, a malformed set dropped
+    # or repeated id dropped, a malformed or unindexed set dropped
     _w = S.parse_get(_GOT)
     ck("stacking-read-keeps-each-sets-order",
-       _w == [{"output": "eDP-1", "views": [3, 4]},
-              {"output": None, "views": [7, 8]}])
+       _w == [{"index": 1, "output": "eDP-1", "views": [3, 4]},
+              {"index": 2, "output": None, "views": [7, 8]}])
+    ck("stacking-read-says-whether-events-are-sent",
+       S.read(_Sock(get=dict(_GOT, event=S.EVENT)))[1] is True
+       and S.read(_Sock(get=_GOT))[1] is False)
+    # THE EVENT: one set's entry; anything else is not one
+    _ev = {"event": S.EVENT, "index": 2, "output-id": 3, "output": "DP-9",
+           "views": [8, 7]}
+    ck("stacking-event-is-one-sets-entry",
+       S.parse_event(_ev) == {"index": 2, "output": "DP-9", "views": [8, 7]}
+       and S.parse_event(dict(_ev, event="view-mapped")) is None
+       and S.parse_event(dict(_ev, index=True)) is None
+       and S.parse_event(None) is None)
+    # MERGED where the set stands; a new set at the end; a vanished one
+    # (no views, no output) dropped
+    _e2 = S.parse_event(_ev)
+    ck("stacking-merge-replaces-a-set-where-it-stands",
+       S.merge(_w, dict(_e2, index=1)) == [dict(_e2, index=1), _w[1]])
+    ck("stacking-merge-adds-a-new-set-at-the-end",
+       S.merge(_w, dict(_e2, index=5)) == _w + [dict(_e2, index=5)])
+    ck("stacking-merge-drops-a-vanished-set",
+       S.merge(_w, {"index": 1, "output": None, "views": []}) == [_w[1]]
+       and S.merge(_w, {"index": 9, "output": None, "views": []}) == _w)
     for _bad in (None, [], {"wsets": "x"}, {"views": [1]}):
         try:
             S.parse_get(_bad)
@@ -18506,13 +18527,49 @@ def _stacking_watcher_cells(ck, Watcher, _ws, _Sock, _GOT, _NSM):
            w.stack_have is True and w.stack_last is not None
            and w.stack_last[1][0]["views"] == [3, 4]
            and any("reports it" in m for m in _logs))
+        # A PLUGIN WITHOUT EVENTS is read every tick; one with them only
+        # when the safety read is due
+        w._poll_stacking(_yes)
+        _ed = _Sock(get=dict(_GOT, event="stacking-changed#"))
+        w._poll_stacking(_ed)
+        w._poll_stacking(_ed)
+        ck("stacking-poll-reads-each-tick-only-without-events",
+           len(_yes.sent) == 2 and len(_ed.sent) == 1
+           and w.stack_edge is True
+           and any("as it changes" in m for m in _logs))
+        w.stack_due = 0.0
+        w._poll_stacking(_ed)
+        ck("stacking-poll-with-events-reads-when-the-safety-read-is-due",
+           len(_ed.sent) == 2)
+        # AN EVENT outside a change is folded into the reading
+        w.transition_until = 0.0
+        w._on_event({"event": "stacking-changed#", "index": 1,
+                     "output-id": 1, "output": "eDP-1", "views": [4, 3]})
+        ck("stacking-event-is-folded-into-the-reading",
+           w.stack_last[1][0]["views"] == [4, 3]
+           and w.stack_last[1][1]["views"] == [7, 8])
+        # DURING A CHANGE it reports the collapse: dropped, and a full read
+        # asked for once it is over
+        _before = w.stack_last
+        w.stack_due = 9e12
+        w.transition_until = __import__("time").time() + 60
+        w._stacking_changed({"event": "stacking-changed#", "index": 1,
+                             "output-id": 1, "output": "eDP-1",
+                             "views": [3, 4, 7, 8]})
+        ck("stacking-event-during-a-change-is-dropped",
+           w.stack_last is _before and w.stack_due == 0.0)
+        w.transition_until = 0.0
+        w._on_event({"event": "stacking-changed#", "index": 1,
+                     "output-id": 1, "output": "eDP-1", "views": [3, 4]})
         # A CHANGE BEGINNING FREEZES THE LAST READING; the re-place owes
         # it back with the focus-back window's set on top
         w.transition_until = 0.0
+        w.stack_due = 9e12
         w._on_event({"event": "output-removed", "output": {"name": "DP-9"}})
         ck("stacking-a-change-freezes-the-last-reading",
            w.stack_frozen is not None
-           and w.stack_frozen[1] == w.stack_last[1])
+           and w.stack_frozen[1] == w.stack_last[1]
+           and w.stack_due == 0.0)
         w.focus_frozen = (3, __import__("time").time())
         w._owe_focus()
         ck("stacking-the-re-place-owes-the-frozen-order",
@@ -18570,6 +18627,14 @@ def _stacking_watcher_cells(ck, Watcher, _ws, _Sock, _GOT, _NSM):
         ck("stacking-back-runs-after-focus-back-in-the-placer",
            0 < _st.find("_give_focus_back") < _st.find(
                "_give_stacking_back"))
+        # AN EVENT BEFORE ANY FULL READ has nothing to fold into
+        w.transition_until, w.stack_last, w.stack_due = 0.0, None, 9e12
+        w._stacking_changed({"event": "stacking-changed#", "index": 1,
+                             "output": "eDP-1", "views": [1]})
+        ck("stacking-event-before-a-read-asks-for-one",
+           w.stack_last is None and w.stack_due == 0.0)
+        ck("stacking-events-are-subscribed",
+           "stacking.EVENT" in _insp.getsource(Watcher.run))
         _cl = _insp.getsource(Watcher._capture_loop)
         ck("stacking-is-polled-only-outside-a-change",
            "if not self._in_transition():\n"

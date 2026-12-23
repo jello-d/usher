@@ -31,10 +31,23 @@ Every workspace set is listed, parked ones too (an undock holds the leaving
 panel's windows in a wset with no output). Toplevel roots only. `set` takes a
 PARTIAL list: the listed views take the slots the listed views held, in the
 given order, and everything unlisted stays put. It never touches focus.
+
+EDGE-TRIGGERED where the plugin can (wayfire-mods, 2026-12-23): an ipc-rules
+custom event, one per workspace set whose order changed (a raise, a map or
+unmap, a move between sets), carrying that set's entry exactly as `get` does:
+
+    {"event": "stacking-changed#", "index": N, "output-id": M|null,
+     "output": name|null, "views": [ids bottom to top]}
+
+A set that vanished is sent once with views [] and output null. A plugin that
+sends the event says so in `get` ("event": "stacking-changed#"); one that
+does not is read by polling. ipc-rules accepts any `#` name in a watch list,
+so subscribing is harmless when no plugin is there to send it.
 """
 
 GET = "stacking/get"
 SET = "stacking/set"
+EVENT = "stacking-changed#"
 
 
 class Absent(Exception):
@@ -74,29 +87,69 @@ def _ids(seq):
     return out
 
 
+def _entry(w):
+    """One set's entry, {"index", "output", "views"}, or None when `w` is
+    not one. The index is the set's identity; a set without one cannot be
+    matched by a later event, so it is not an entry."""
+    if not isinstance(w, dict):
+        return None
+    i, name = w.get("index"), w.get("output")
+    if not isinstance(i, int) or isinstance(i, bool):
+        return None
+    return {"index": i, "output": name if isinstance(name, str) else None,
+            "views": _ids(w.get("views"))}
+
+
 def parse_get(reply):
-    """A stacking/get reply as [{"output": name|None, "views": [ids]}],
-    bottom to top within each set. PURE. A malformed set is dropped and a
-    reply that is not the shape at all raises ValueError, so a caller never
-    takes another request's answer for an empty desk."""
+    """A stacking/get reply as [{"index", "output": name|None, "views":
+    [ids]}], bottom to top within each set. PURE. A malformed set is dropped
+    and a reply that is not the shape at all raises ValueError, so a caller
+    never takes another request's answer for an empty desk."""
     ws = reply.get("wsets") if isinstance(reply, dict) else None
     if not isinstance(ws, list):
         raise ValueError(f"not a stacking reply: {str(reply)[:80]}")
-    out = []
-    for w in ws:
-        if not isinstance(w, dict):
-            continue
-        name = w.get("output")
-        out.append({"output": name if isinstance(name, str) else None,
-                    "views": _ids(w.get("views"))})
-    return out
+    return [e for e in map(_entry, ws) if e is not None]
+
+
+def sends_events(reply):
+    """True when the plugin that answered `get` also sends EVENT. PURE."""
+    return isinstance(reply, dict) and reply.get("event") == EVENT
 
 
 def read(sock):
-    """The compositor's stacking order now (parse_get's shape). Raises
-    Absent without the facility, ValueError on a reply of the wrong shape,
-    and whatever the socket raises otherwise."""
-    return parse_get(_call(sock, GET, {}))
+    """The compositor's stacking order now, as (parse_get's list, whether
+    it is also sent as events). Raises Absent without the facility,
+    ValueError on a reply of the wrong shape, and whatever the socket raises
+    otherwise."""
+    r = _call(sock, GET, {})
+    return parse_get(r), sends_events(r)
+
+
+def parse_event(msg):
+    """An EVENT message as one set's entry, or None when it is not one.
+    PURE."""
+    if not isinstance(msg, dict) or msg.get("event") != EVENT:
+        return None
+    return _entry(msg)
+
+
+def merge(wsets, entry):
+    """`wsets` with one set's new entry applied, as a new list. PURE. The
+    set of the same index is replaced where it stands (the list's order is
+    the block order restore_list keeps), a new one is added at the end, and
+    a vanished one (no views, no output) is dropped."""
+    gone = not entry["views"] and entry["output"] is None
+    out, seen = [], False
+    for w in wsets or ():
+        if w.get("index") == entry["index"]:
+            seen = True
+            if not gone:
+                out.append(entry)
+        else:
+            out.append(w)
+    if not seen and not gone:
+        out.append(entry)
+    return out
 
 
 def restore_list(wsets, top_view=None):
