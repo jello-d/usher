@@ -1250,21 +1250,13 @@ def other_profile_entries(app, ident, profile=None, source=""):
     which on the smaller grid was `personal-overflow`. The daemon now asks
     `left_entry` with the exact key each window held on the desk it left;
     this stays the answer when that is unknown (a one-shot `restore`, or a
-    window learned on no desk this session)."""
+    window learned on no desk this session) only for a window with no
+    family: a family is paired as a set instead (other_family,
+    paired_other)."""
     profile = profile or profile_id()
     keys = match_keys(app, ident, source, ident_first=True)
     found = []
-    for path in glob.glob(os.path.join(STATE, "knowledge-*.json")):
-        name = os.path.basename(path)[len("knowledge-"):-len(".json")]
-        if name == profile:
-            continue
-        # ITS EXISTING CHECK PASSED FOR THE WRONG REASON: the notes
-        # record "a corrupt store being skipped rather than fatal", and it
-        # only ever saw an UNPARSEABLE one, where valid JSON that is not an
-        # object went straight through to `kb.get` and raised.
-        kb = json_object(path)
-        if kb is None:
-            continue
+    for _name, kb in _other_stores(profile):
         for k in keys:
             e = kb.get(k)
             if e:
@@ -1272,6 +1264,107 @@ def other_profile_entries(app, ident, profile=None, source=""):
                 break
     found.sort(key=lambda e: e.get("last_seen", 0), reverse=True)
     return found
+
+
+def _other_stores(profile):
+    """(desk, store) for every desk's store but `profile`'s, in name order.
+
+    ITS EXISTING CHECK PASSED FOR THE WRONG REASON: the notes recorded "a
+    corrupt store being skipped rather than fatal", and only ever saw an
+    UNPARSEABLE one, where valid JSON that is not an object went straight
+    through to `kb.get` and raised. So anything not an object is skipped."""
+    for path in sorted(glob.glob(os.path.join(STATE, "knowledge-*.json"))):
+        name = os.path.basename(path)[len("knowledge-"):-len(".json")]
+        if name == profile:
+            continue
+        kb = json_object(path)
+        if kb is not None:
+            yield name, kb
+
+
+def family_of(kb, key):
+    """{k: entry} for every slot of `key`'s family in `kb`, the base key
+    whether or not it is still stored. PURE."""
+    base = slot_base(key)
+    return {k: e for k, e in kb.items()
+            if slot_base(k) == base and isinstance(e, dict)}
+
+
+def other_family(app, ident, profile=None, source=""):
+    """This identity's WHOLE FAMILY on the other desk that saw it last,
+    {that desk's key: entry}, or {} when no other desk holds it. The key it
+    is found under is the one other_profile_entries would read (match_keys,
+    identity first), so a single window gets the same answer from both."""
+    profile = profile or profile_id()
+    keys = match_keys(app, ident, source, ident_first=True)
+    best, newest = {}, None
+    for _name, kb in _other_stores(profile):
+        fam = next((f for f in (family_of(kb, k) for k in keys) if f), {})
+        if not fam:
+            continue
+        t = max(float(e.get("last_seen") or 0) for e in fam.values())
+        if newest is None or t > newest:
+            best, newest = fam, t
+    return best
+
+
+def _slot_n(k):
+    """The slot index a key carries, 0 for a family's base. PURE."""
+    tail = k[len(slot_base(k)):]
+    return int(tail[1:]) if tail else 0
+
+
+def family_pairing(here, there):
+    """{this desk's key: the other desk's entry} for ONE family. PURE.
+
+    `here` is this desk's slots of the family, {key: entry, or None for a
+    key a window is about to take with nothing stored yet}; `there` is the
+    family on the desk it came from (other_family).
+
+    THE MEMBERS ARE INTERCHANGEABLE, which is what a family is: nothing
+    tells two shells in one directory apart, so no pairing is "the" right
+    one, and what has to survive the move is the SET of surfaces the family
+    held. So the family is paired as a set, one other-desk entry each,
+    instead of every member reading slot 0 there (other_profile_entries).
+
+    A slot already on a surface the other desk's family also held pairs
+    with that member first, so it is left where it is; the rest pair in
+    order. Both sides go freshest first (then by index), so a stale sibling
+    neither takes a member a live window needed nor dictates anything (it
+    also fails surface_dictates' freshness test). A key with no entry sorts
+    last, so adding one never changes an earlier pairing."""
+    def order(fam):
+        return sorted(fam, key=lambda k: (
+            -float((fam[k] or {}).get("last_seen") or 0), _slot_n(k)))
+    left = order(there)
+    out = {}
+    mine = order(here)
+    for hk in mine:
+        s = (here[hk] or {}).get("surface") or ""
+        tk = next((t for t in left
+                   if s and (there[t].get("surface") or "") == s), None)
+        if tk is not None:
+            out[hk] = there[tk]
+            left.remove(tk)
+    for hk in mine:
+        if hk not in out and left:
+            out[hk] = there[left.pop(0)]
+    return out
+
+
+def paired_other(kb, key, there, taken=()):
+    """The other desk's entry paired with this desk's slot `key` of its
+    family (family_pairing), or None. `key` need not be stored yet (a
+    window about to take a new sibling), and `taken` are such keys other
+    live windows already hold, so they count as members. PURE."""
+    if not key or not there:
+        return None
+    here = family_of(kb, key)
+    base = slot_base(key)
+    for k in list(taken) + [key]:
+        if slot_base(k) == base:
+            here.setdefault(k, None)
+    return family_pairing(here, there).get(key)
 
 
 def left_entry(profile, key):
@@ -1312,8 +1405,9 @@ def surface_dictates(here, others, left_at, shared=1, loaded_at=None):
     `left_at`, an other-desk entry with no surface, or a window SHARING its
     identity with another live window, where other_profile_entries sees only
     slot 0 of the family and would send every member to one surface, i.e. a
-    stack. The daemon passes shared=1 when `others` is the window's OWN
-    entry (left_entry), since then there is no family to confuse."""
+    stack. Callers pass shared=1 when `others` is the window's OWN entry
+    (left_entry) or its family's paired member (paired_other), since then
+    there is no family to confuse."""
     if not here or not others or left_at is None or shared > 1:
         return False
     # A PINNED SLOT IS THE USER'S DECISION at this desk, and only an
@@ -11818,16 +11912,22 @@ def do_verify(against=None, tol=2):
     return 0 if (moved == 0 and miss == 0) else 1
 
 
-def restore_by_surface(pairs, unlive, live, outs, profile):
+def restore_by_surface(pairs, unlive, live, outs, profile, kb=None):
     """`restore`'s half of the rule the daemon's placer applies: a paired
     window whose slot here disagrees with the surface it held at the desk it
     came from is given the surface's slot instead (surface_dictates), and a
     live window with no slot here is given its surface's slot (the seed).
     Returns (pairs, unlive). The clock is the DAEMON's (desk_clock), since a
-    one-shot's own load is not when you arrived at this desk."""
+    one-shot's own load is not when you arrived at this desk.
+
+    `kb` is the store the pairs' entries came from, so each entry's key is
+    known and a FAMILY is paired as a set with its members on the other
+    desk (paired_other), as the daemon does at a login."""
     left, loaded = desk_clock(profile)
     if not surface_map()[0]:
         return pairs, unlive
+    kb = kb or {}
+    keys = {id(e): k for k, e in kb.items()}
     seen = [(app_of(w), identity(w)) for w in live]
 
     def _src(w):
@@ -11838,44 +11938,68 @@ def restore_by_surface(pairs, unlive, live, outs, profile):
         app, ident = app_of(lv), identity(lv)
         if left is not None and not e.get("sticky"):
             src = _src(lv)
+            mine = paired_other(kb, keys.get(id(e)),
+                                other_family(app, ident, profile, src))
             if surface_dictates(
-                    e, other_profile_entries(app, ident, profile, src),
-                    left, seen.count((app, ident)), loaded):
-                seed, _why = surface_target(app, ident, src, profile, outs)
+                    e, [mine] if mine else other_profile_entries(
+                        app, ident, profile, src),
+                    left, 1 if mine else seen.count((app, ident)), loaded):
+                seed, _why = surface_target(app, ident, src, profile, outs,
+                                            [mine] if mine else None)
                 if seed:
                     e = seed
-        # A SLOT THE MAP HAS MOVED OUT FROM UNDER: its surface is somewhere
-        # else now, so the window goes there, from its own entry
-        _o = entry_output(e, outs)
-        if not e.get("seeded_from") and not e.get("sticky") and \
-                slot_drifted(e, surface_map()[0],
-                             _o["name"] if _o else None):
-            seed, _why = surface_target(app, ident, _src(lv), profile,
-                                        outs, [placement_entry(e)])
-            if seed:
-                e = seed
-        out.append((lv, e))
-    still = []
+        out.append((lv, _undrift(lv, e, outs, profile, _src)))
+    still = _restore_seeds(unlive, out, outs, profile, kb, _src)
+    return out, still
+
+
+def _undrift(lv, e, outs, profile, src_of):
+    """restore_by_surface's second rule for one pair: A SLOT THE MAP HAS
+    MOVED OUT FROM UNDER goes to where its surface is now, from its own
+    entry. The entry to place from."""
+    _o = entry_output(e, outs)
+    if not e.get("seeded_from") and not e.get("sticky") and \
+            slot_drifted(e, surface_map()[0], _o["name"] if _o else None):
+        seed, _why = surface_target(app_of(lv), identity(lv), src_of(lv),
+                                    profile, outs, [placement_entry(e)])
+        if seed:
+            return seed
+    return e
+
+
+def _restore_seeds(unlive, out, outs, profile, kb, src_of):
+    """restore_by_surface's seeds: each live window with no slot here is
+    given its surface's slot, appended to `out`. Returns those left
+    unplaced. A family member takes the next sibling key, and the member
+    of its family on the other desk that pairs with it (paired_other)."""
+    still, given = [], []
     for lv in unlive:
         # THE DAEMON'S GATES: a window nobody can identify is never placed
         # from a guess, and one the user excluded is left alone.
         if unidentified(lv) or is_transient(lv):
             still.append(lv)
             continue
-        seed, _why = surface_target(app_of(lv), identity(lv), _src(lv),
-                                    profile, outs)
+        app, ident, src = app_of(lv), identity(lv), src_of(lv)
+        key = next_slot_key(app, ident, set(kb) | set(given))
+        mine = paired_other(kb, key, other_family(app, ident, profile, src),
+                            given)
+        given.append(key)
+        seed, _why = surface_target(app, ident, src, profile, outs,
+                                    [mine] if mine else None)
         if seed:
             out.append((lv, seed))
         else:
             still.append(lv)
-    return out, still
+    return still
 
 
 def do_restore(dry, only=None, source=None):
     sock = ipc()
     prof = profile_id()
+    kb = None
     if source is None:
-        entries = list(load_knowledge(prof).values())
+        kb = load_knowledge(prof)
+        entries = list(kb.values())
         print(f"from the knowledge base (profile {prof})")
     else:
         label, snap = source
@@ -11892,7 +12016,8 @@ def do_restore(dry, only=None, source=None):
     # and its dry run report and undo what the daemon chose. Only for the
     # live store: a milestone is a deliberate replay of one moment.
     if source is None:
-        pairs, unlive = restore_by_surface(pairs, unlive, live, outs, prof)
+        pairs, unlive = restore_by_surface(pairs, unlive, live, outs, prof,
+                                           kb)
     acted = 0
     unplaceable = []
     for lv, e in pairs:

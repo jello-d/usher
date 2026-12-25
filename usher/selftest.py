@@ -7068,6 +7068,202 @@ def _own_halves_cells(ck):
          engine.source_trigger, engine.source_trigger_plan) = real
 
 
+def _t_family_pairing(ck):
+    """A FAMILY (windows of one identity, interchangeable by definition)
+    is paired AS A SET with its members on the desk it came from, so its
+    members fill the surfaces they held there instead of all reading slot
+    0's. Pure halves here; the placer's are in _t_watcher."""
+    pair = engine.family_pairing
+
+    def _e(surface, seen=100.0):
+        return {"surface": surface, "last_seen": seen}
+    h0, h1 = engine.slot_key("foo", "x", 0), engine.slot_key("foo", "x", 1)
+    h2 = engine.slot_key("foo", "x", 2)
+    ck("a-slot-on-a-surface-the-family-held-there-pairs-with-it",
+       pair({h0: _e("A"), h1: _e("B")}, {h0: _e("B"), h1: _e("A")})
+       == {h0: _e("A"), h1: _e("B")})
+    ck("the-rest-pair-in-order",
+       pair({h0: _e("X"), h1: _e("Y")}, {h0: _e("A"), h1: _e("B")})
+       == {h0: _e("A"), h1: _e("B")})
+    ck("a-fresh-slot-takes-the-fresh-member-first",
+       pair({h0: _e("X", 10.0), h1: _e("Y")},
+            {h0: _e("A"), h1: _e("B", 5.0)})
+       == {h1: _e("A"), h0: _e("B", 5.0)})
+    _base = pair({h0: _e("X")}, {h0: _e("A"), h1: _e("B")})
+    _more = pair({h0: _e("X"), h1: None}, {h0: _e("A"), h1: _e("B")})
+    ck("a-key-with-no-entry-pairs-last-and-moves-nothing-earlier",
+       _base == {h0: _e("A")} and _more == {h0: _e("A"), h1: _e("B")})
+    ck("more-slots-than-members-leaves-the-stalest-unpaired",
+       pair({h0: _e("X", 5.0), h1: _e("Y"), h2: _e("Z", 50.0)},
+            {h0: _e("A")}) == {h1: _e("A")})
+    ck("no-members-there-pairs-nothing", pair({h0: _e("X")}, {}) == {})
+
+    po = engine.paired_other
+    _there = {h0: _e("A"), h1: _e("B")}
+    ck("a-new-sibling-pairs-past-the-taken-ones",
+       po({}, h1, _there, [h0]) == _e("B")
+       and po({}, h1, _there, []) == _e("A"))
+    ck("a-taken-key-of-another-family-is-not-a-member",
+       po({}, h1, _there, [engine.slot_key("foo", "y", 0)]) == _e("A"))
+    ck("a-stored-slot-pairs-from-the-store",
+       po({h0: _e("B"), h1: _e("X")}, h1, _there) == _e("A")
+       and po({h0: _e("B"), h1: _e("X")}, h0, _there) == _e("B"))
+    ck("no-key-or-no-family-there-is-no-answer",
+       po({}, None, _there) is None and po({}, h0, {}) is None)
+    _t_other_family(ck, _e)
+    _t_restore_family(ck, _e)
+
+
+def _t_other_family(ck, _e):
+    """other_family reads the OTHER desks' stores, planted in a temp
+    STATE: the whole family, from the desk that saw it last."""
+    _rstate = engine.STATE
+    _tdir = tempfile.mkdtemp(prefix="usher-fam-", dir="/var/tmp")
+    k0, k1 = engine.slot_key("foo", "x", 0), engine.slot_key("foo", "x", 1)
+    try:
+        engine.STATE = _tdir
+
+        def _plant(desk, blob):
+            engine.write_json(os.path.join(_tdir, f"knowledge-{desk}.json"),
+                              json.dumps(blob))
+        # THE OLDER DESK SORTS FIRST by name, so "the first desk read" and
+        # "the desk that saw it last" are different answers
+        _plant("AOLD", {k0: _e("A", 10.0), k1: _e("B", 10.0)})
+        _plant("NEW", {k0: _e("C", 50.0), k1: _e("D", 50.0),
+                       engine.kkey("foo", "other"): _e("Q", 90.0)})
+        _plant("HERE", {k0: _e("H", 99.0)})
+        _plant("JUNK", [1, 2])
+        ck("the-family-comes-whole-from-the-desk-that-saw-it-last",
+           engine.other_family("foo", "x", "HERE")
+           == {k0: _e("C", 50.0), k1: _e("D", 50.0)})
+        ck("this-desk-is-never-the-other-desk",
+           engine.other_family("foo", "x", "NEW") == {k0: _e("H", 99.0)}
+           and engine.other_family("foo", "x", "HERE") != {
+               k0: _e("H", 99.0)})
+        _plant("BASELESS", {k1: _e("E", 70.0)})
+        ck("a-family-whose-base-aged-out-is-still-found",
+           engine.other_family("foo", "x", "HERE") == {k1: _e("E", 70.0)})
+        # AND THE REFACTOR OF other_profile_entries kept its answer: slot 0
+        # per desk, newest first, this desk and the junk store skipped
+        ck("other-profile-entries-still-reads-slot-0-per-desk",
+           engine.other_profile_entries("foo", "x", "HERE")
+           == [_e("C", 50.0), _e("A", 10.0)])
+        ck("an-identity-no-desk-holds-has-no-family",
+           engine.other_family("foo", "nobody", "HERE") == {})
+    finally:
+        engine.STATE = _rstate
+        for _f in os.listdir(_tdir):
+            os.unlink(os.path.join(_tdir, _f))
+        os.rmdir(_tdir)
+
+
+def _t_restore_family(ck, _e):
+    """`restore` pairs a family the way the daemon does, given the store
+    its entries came from (do_restore passes it)."""
+    k0, k1 = engine.kkey("foo", ""), engine.slot_key("foo", "", 1)
+    there = {k0: _e("A", 150.0), k1: _e("B", 150.0)}
+    names = ("desk_clock", "surface_map", "surface_target", "other_family",
+             "other_profile_entries", "window_origin", "slot_drifted",
+             "unidentified", "is_transient", "identity")
+    saved = {n: getattr(engine, n) for n in names}
+    try:
+        engine.desk_clock = lambda p: (100.0, 200.0)
+        engine.surface_map = lambda fresh=False: ({"A": {}, "B": {}}, "")
+        engine.surface_target = lambda a, i, s, p, o, others=None: (
+            {"seeded_from": others[0]["surface"] if others else "slot0"},
+            "")
+        engine.other_family = lambda a, i, p=None, s="": dict(there)
+        engine.other_profile_entries = lambda a, i, p=None, s="": [
+            there[k0]]
+        engine.window_origin = lambda pid: ("",)
+        engine.slot_drifted = lambda *a: False
+        engine.unidentified = engine.is_transient = lambda v: False
+        engine.identity = lambda v: ""
+        lv = [{"id": 1, "app-id": "foo"}, {"id": 2, "app-id": "foo"}]
+        kb = {k0: _e("X", 150.0), k1: _e("Y", 150.0)}
+        got, _u = engine.restore_by_surface(
+            [(lv[0], kb[k0]), (lv[1], kb[k1])], [], lv, {}, "HERE", kb)
+        ck("restore-fills-a-familys-surfaces-as-a-set",
+           [e.get("seeded_from") for _l, e in got] == ["A", "B"])
+        # CONTROL: without the store, the old rule: a shared identity is
+        # exempt from the surface, so both keep this desk's slots
+        got, _u = engine.restore_by_surface(
+            [(lv[0], kb[k0]), (lv[1], kb[k1])], [], lv, {}, "HERE")
+        ck("restore-without-the-store-keeps-the-old-rule",
+           [e.get("surface") for _l, e in got] == ["X", "Y"])
+        got, still = engine.restore_by_surface([], lv, lv, {}, "HERE", {})
+        ck("restore-seeds-a-family-with-nothing-here-one-member-each",
+           [e.get("seeded_from") for _l, e in got] == ["A", "B"]
+           and still == [])
+        _src = inspect.getsource(engine.do_restore)
+        ck("do-restore-hands-the-store-to-the-surface-rule",
+           re.search(r"restore_by_surface\([^)]*\bkb\)", _src)
+           is not None)
+    finally:
+        for n, f in saved.items():
+            setattr(engine, n, f)
+
+
+def _login_family_cells(ck, w, fam_run, there, k0, k1, views, seeded):
+    """A FAMILY AT A LOGIN, on the placer: nothing says which slot each
+    member held on the desk it came from (no left_keys), so the family is
+    paired as a set with its members there (engine.family_pairing) and
+    each goes to a DIFFERENT surface. The control is the dock harness's
+    own "without-the-desk-left" row, where no other desk has the family."""
+    _rof = engine.other_family
+    try:
+        engine.other_family = lambda a, i, p=None, s="": (
+            dict(there) if i == "titan:fam" else {})
+        ck("at-a-login-a-family-fills-its-surfaces-as-a-set",
+           fam_run(False) == [(61, "ref", (0, 300)), (62, "ref2", (0, 300))])
+        ck("at-a-login-the-second-member-holds-a-new-sibling",
+           w.slot_held.get(k0) == 61 and w.slot_held.get(k1) == 62)
+        # AND WITH NOTHING STORED HERE: both are seeded, the second under
+        # a sibling key of its own, or the base the first holds refuses it
+        seeded.clear()
+        w.kb, w.slot_held, w.sweep_rects = {}, {}, {}
+        w.placed.clear()
+        w.left_keys, w.left_from = {}, None
+        w.redisplay_ok = {61, 62}
+        for _i in (61, 62):
+            w.deadline[_i] = time.time() + 100
+        # EACH SEEDED ONCE: the second asks for the sibling key it will
+        # hold, so it is not first seeded from the first one's member and
+        # then seeded again at the ledger (two "seeded" lines, one wrong)
+        _asked = []
+        _rseed = w._seed
+        w._seed = lambda *a, **k: _asked.append(a[1]["id"]) or _rseed(
+            *a, **k)
+        try:
+            w._place_view(views[0])
+            w._place_view(views[1])
+        finally:
+            del w._seed
+        ck("a-family-with-nothing-here-is-seeded-one-member-each",
+           [(v, f) for v, f, _p in seeded] == [(61, "ref"), (62, "ref2")]
+           and w.slot_held.get(k0) == 61 and w.slot_held.get(k1) == 62)
+        ck("each-family-member-is-seeded-once", _asked == [61, 62])
+        # A GONE WINDOW STILL IN THE LEDGER is no member: one holds a
+        # sibling key below the one the second live window is given, and
+        # counting it would pair that window past the family's end
+        seeded.clear()
+        w.placed.clear()
+        _k2 = engine.slot_key(engine.slot_base(k0).split("\x00")[0],
+                              "titan:fam", 2)
+        w.kb = {k0: dict(there[k0], surface="elsewhere", last_seen=190.0)}
+        w.slot_held, w.sweep_rects = {k1: 999}, {}
+        w.redisplay_ok = {61, 62}
+        for _i in (61, 62):
+            w.deadline[_i] = time.time() + 100
+        w._place_view(views[0])
+        w._place_view(views[1])
+        ck("a-gone-holder-is-not-a-family-member",
+           [(v, f) for v, f, _p in seeded] == [(61, "ref"), (62, "ref2")]
+           and w.slot_held.get(_k2) == 62)
+    finally:
+        engine.other_family = _rof
+
+
 def _t_source_gone(ck):
     """A capture asked after the account's display went (a logoff that
     stopped the session first) is said as that, with the roster's age, not
@@ -17865,6 +18061,10 @@ def _t_displays(ck):
         _seeded = []
         _rseat2 = Watcher._seat_view
         _rsm2, _rope = engine.surface_map, engine.other_profile_entries
+        # NO OTHER DESK'S FAMILY unless a cell plants one: the real reader
+        # would read whatever stores the sandbox holds
+        _rofam = engine.other_family
+        engine.other_family = lambda a, i, p=None, s="": {}
         try:
             def _seat_moves(self, v, e, o):
                 # AS A PLACEMENT WOULD: the view is now where it was sent,
@@ -18173,6 +18373,8 @@ def _t_displays(ck):
                     # above pass over a placer that seeds every window.
                     ck("without-the-desk-left-a-family-keeps-the-old-rule",
                        _fam_run(False) == [(61, None, (100, 120))])
+                    _login_family_cells(ck, w, _fam_run, _left_store,
+                                        _mk0, _mk1, _mv, _seeded)
                     # A KEY FROM ANOTHER IDENTITY IS NOT THIS WINDOW'S: its
                     # identity changed since it was learned, so it is asked
                     # about by identity instead. With the control.
@@ -18535,6 +18737,7 @@ def _t_displays(ck):
         finally:
             Watcher._seat_view = _rseat2
             engine.surface_map, engine.other_profile_entries = _rsm2, _rope
+            engine.other_family = _rofam
             w.place_sock = None
             w.redisplay_ok = set()
             w.deadline.pop(42, None)
@@ -20704,7 +20907,7 @@ def selftest():
                      _t_own_login_wait,
                      _t_relaunch, _t_chrome, _t_chrome_sizes, _t_learn,
                      _t_geometry, _t_placement, _t_snapshots, _t_undo,
-                     _t_profiles,
+                     _t_profiles, _t_family_pairing,
                      _t_migration, _t_watcher, _t_displays, _t_focus,
                      _t_stacking, _t_login_stacking,
                      _t_contracts):

@@ -608,8 +608,12 @@ anywhere else (including outside every surface) is stale, so the surface wins
 and the next capture relearns it. Once you have arrived, what you arrange by
 hand is learned and kept: a slot learned since you arrived is never overruled.
 Two windows sharing one identity (two shells in one directory) each go to
-the surface its own slot held on the desk you came from. To keep a spot no
-surface covers, name it in the desk's map.
+the surface its own slot held on the desk you came from. When usher cannot
+know which slot was whose (you log in at a different desk from the one you
+left, or run `usher restore`), such windows are interchangeable, so they are
+placed as a set: they fill the surfaces the family held there, one each, and
+one already on such a surface stays. To keep a spot no surface covers, name
+it in the desk's map.
 
 **Editing the map is applied on its own.** A learned slot remembers the
 surface it was learned in, and that name is the intent: the slot's rect is

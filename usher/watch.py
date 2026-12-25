@@ -1430,6 +1430,11 @@ class Watcher:
         # reason to skip the surface (`shared` is 1): each member goes to the
         # surface it held, not slot 0's.
         _mine = self._left_entry(vid, app, _ident)
+        _fkey = None
+        if not _mine:
+            _fkey, _mine = self._family_guess(
+                vid, app, _ident, _src, e, skey, own_unlearned, _left,
+                _views)
         if (e and not own_unlearned and not e.get("sticky")
                 and _left is not None):
             _shared = 1 if _mine else sum(
@@ -1466,7 +1471,12 @@ class Watcher:
             # late chance, or a dock. A dock is exactly when it is wanted.
             s = self._seed(app, v, _src or "", _mine)
             if s:
-                e, skey, seeded = s, None, True
+                # A NEW SIBLING SEEDED FROM ITS FAMILY holds that sibling's
+                # key, or the second member would be refused the base key
+                # the first one holds ("slot taken").
+                _sib = (_fkey if _mine and _fkey
+                        and _fkey != engine.slot_base(_fkey) else None)
+                e, skey, seeded = s, _sib, True
         if not e:
             return   # never seen this identity -> we don't know where it goes
         return e, skey, seeded, _mine, _ident
@@ -1506,11 +1516,22 @@ class Watcher:
             # 2026-11-13). Its own entry on the desk it came from names its
             # surface, so it goes there, under a NEW sibling key the next
             # capture will learn it into.
-            s = e if seeded else self._seed(app, v, _src or "", _mine)
+            with self.lock:
+                _new = engine.next_slot_key(
+                    app, _ident, set(self.slot_held) | set(self.kb))
+            # ITS OWN entry there, when known; else the family member that
+            # pairs with the NEW key, not the held one's (that is the
+            # window holding it, already placed from it), so a seed made
+            # from the held key's pair is made again.
+            _own = self._left_entry(vid, app, _ident)
+            _m = _own or self._family_entry(app, _ident, _src or "", _new,
+                                            _live)
+            if seeded and _own:
+                s = e
+            else:
+                s = self._seed(app, v, _src or "", _m) if _m else None
             if s:
-                with self.lock:
-                    skey = engine.next_slot_key(
-                        app, _ident, set(self.slot_held) | set(self.kb))
+                skey = _new
                 e, seeded, own = s, True, None
         if own == "held":
             # ONCE PER WINDOW, NOT PER EVENT. This runs from every map and
@@ -1830,6 +1851,53 @@ class Watcher:
         if not k or engine.slot_base(k) != engine.kkey(app, ident):
             return None
         return engine.left_entry(was, k)
+
+    def _family_guess(self, vid, app, ident, src, e, skey, own_unlearned,
+                      left, views):
+        """(key, entry) when it is NOT KNOWN WHICH SLOT A WINDOW HELD on
+        the desk it came from (a login, not a desk change): its FAMILY's
+        member there, paired as a set (engine.family_pairing), is the next
+        best answer, since family members are interchangeable. A window
+        with nothing here asks for the sibling key it would take.
+        (None, None) when nothing will ask: no map, or neither a seed nor a
+        dictate to come (_choose_entry's own gates)."""
+        asks = (not e or own_unlearned
+                or (not e.get("sticky") and left is not None))
+        if not asks or not engine.surface_map()[0]:
+            return None, None
+        key = (skey if e and not own_unlearned
+               else self._new_sibling(app, ident, vid, views))
+        return key, self._family_entry(app, ident, src or "", key,
+                                       {w.get("id") for w in views or ()})
+
+    def _new_sibling(self, app, ident, vid, views):
+        """The key this window would hold in its family here: one it holds
+        already, else the first a LIVE window does not (engine.next_slot_key
+        over the store and the live holders)."""
+        base = engine.kkey(app, ident)
+        live = {w.get("id") for w in views or ()}
+        with self.lock:
+            for k, h in self.slot_held.items():
+                if h == vid and engine.slot_base(k) == base:
+                    return k
+            used = {k for k, h in self.slot_held.items() if h in live}
+            return engine.next_slot_key(app, ident, used | set(self.kb))
+
+    def _family_entry(self, app, ident, src, key, live):
+        """The other desk's family member paired with this desk's slot
+        `key` (engine.paired_other), or None. The other stores are read
+        outside the lock; the pairing is made under it. A held key counts
+        as a member when a `live` window (a set of ids) holds it."""
+        if not key:
+            return None
+        there = engine.other_family(app, ident, self.kb_profile, src)
+        if not there:
+            return None
+        base = engine.slot_base(key)
+        with self.lock:
+            taken = [k for k, h in self.slot_held.items()
+                     if engine.slot_base(k) == base and h in live]
+            return engine.paired_other(self.kb, key, there, taken)
 
     def _seed(self, app, v, src="", mine=None):
         """A starting slot from the SURFACE this window occupies at another
