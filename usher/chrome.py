@@ -67,6 +67,17 @@ def is_chrome_slot(key):
 
 CHROME_APPS = {"google-chrome", "chromium"}
 
+# WHICH EXECUTABLES START EACH BROWSER, by its app-id (lower case), and
+# whether usher reads that browser's profiles (Google Chrome's session
+# files and Local State; Chromium's are not read). One browser's saved
+# window never starts the other, and one's live window is not evidence
+# the other is up: a throwaway Chromium window started a bare Google
+# Chrome (the profile picker) at a login, and that picker then read as
+# "Chrome is up" and kept the real one shut (dragonfly 2026-12-29).
+BROWSERS = (("google-chrome", ("google-chrome", "google-chrome-stable"),
+             True),
+            ("chromium", ("chromium", "chromium-browser"), False))
+
 
 def is_chrome(app):
     """Chrome/Chromium by app-id, case-INSENSITIVELY. A window that comes up

@@ -44,7 +44,7 @@ from datetime import date
 # global of its own (its one cache is mutated in place, never reassigned), so
 # there is nothing here that can go stale. The engine's users of it are
 # ChromePlugin, chrome_profiles_for, and the selftest fixtures.
-from .chrome import (CHROME_FLAGS, CHROME_STAGGER, browser_pids,
+from .chrome import (BROWSERS, CHROME_FLAGS, CHROME_STAGGER, browser_pids,
                      strip_counts, after_browser, app_window_argv,
                      is_app_window_argv, is_app_window_id,
                      claim_by_size, last_active_profiles,
@@ -3849,61 +3849,74 @@ class ChromePlugin(WindowPlugin):
         return asked
 
     def relaunch_missing(self, saved, live):
-        """Start the browser if the last session had Chrome windows and none
-        is running now. Chrome restores its OWN windows, but only once
-        something starts it, so on a login where nothing did, usher was
+        """Start each browser whose windows the last session had, when none
+        of ITS windows is up now. Chrome restores its OWN windows, but only
+        once something starts it, so on a login where nothing did, usher was
         leaving the largest part of the desk shut. It starts the browser and
         nothing more: which windows come back stays Chrome's business.
 
-        Started PER PROFILE, naming each one. A bare `google-chrome` on a box
-        with several profiles and no `Default` opens the profile PICKER and
-        waits for a human, restoring nothing at all, so the one thing usher
-        had to get right about starting it was which profile to start."""
+        ONE BROWSER AT A TIME (chrome.BROWSERS): a Chromium window starts
+        Chromium and nothing else, and a live Chromium says nothing about
+        Google Chrome.
+
+        Google Chrome is started PER PROFILE, naming each one. A bare
+        `google-chrome` on a box with several profiles and no `Default`
+        opens the profile PICKER and waits for a human, restoring nothing
+        at all, so the one thing usher had to get right about starting it
+        was which profile to start."""
         # PER USER ON BOTH SIDES, because another account running its own
         # browser on this display answers neither question for us: its saved
         # window is not ours to restore, and its LIVE browser is not evidence
         # that ours is up. Without the second test a personal Chrome would
         # simply not come back on any login where the work one was already
         # running, which is the quiet direction.
-        _mine = {w.get("app_id") for w in saved
-                 if is_chrome(w.get("app_id")) and w.get("owner") is None}
-        if not _mine:
-            return set()
-        if any(is_chrome(pview(v)["app"]) for v in our_views(live)):
-            return set()
-        exe = next((shutil.which(c) for c in
-                    ("google-chrome", "google-chrome-stable", "chromium",
-                     "chromium-browser") if shutil.which(c)), None)
-        if not exe:
-            return set()
-        n = 0
-        for prof in chrome_profiles_for(saved):
-            if n:
-                # STAGGER. Chrome is a singleton per user-data-dir: the first
-                # invocation becomes the browser process and later ones hand
-                # their request to it over a socket that does not exist yet.
-                # Firing both in the same second is a race, and the loser does
-                # not restore its session. Observed on manifold, where two
-                # profiles were launched in the same second and only one came
-                # back with its windows.
-                time.sleep(CHROME_STAGGER)
-            argv = ([exe] + CHROME_FLAGS
-                    + ([f"--profile-directory={prof}"] if prof else []))
-            _announce("launch  " + " ".join(
-                [os.path.basename(exe)] + argv[1:]))
-            app_spawn(argv, _SPAWN_WATCH)
-            n += 1
-        if n:
+        up = {pview(v)["app"].lower() for v in our_views(live)}
+        started = set()
+        for name, exes, profiled in BROWSERS:
+            rows = [w for w in saved if w.get("owner") is None
+                    and (w.get("app_id") or "").lower() == name]
+            if not rows or name in up:
+                continue
+            exe = next((shutil.which(c) for c in exes if shutil.which(c)),
+                       None)
+            if not exe:
+                continue
+            profs = chrome_profiles_for(rows) if profiled else [None]
+            if _start_browser(exe, profs):
+                # THE APP-IDS AS THE SAVED ROWS SPELL THEM, not a literal:
+                # XWayland reports `Google-chrome` where native Wayland
+                # reports `google-chrome` and BOTH are in a real store, so
+                # returning one spelling would leave the registry default
+                # free to start the browser a second time under the other.
+                started |= {w.get("app_id") for w in rows}
+        if started:
             # WHEN, so an app window started after this waits for the
             # browser instead of racing it (chrome.after_browser).
             global _BROWSER_LAUNCHED_AT
             _BROWSER_LAUNCHED_AT = time.time()
-        # THE APP-IDS AS THE SAVED ROWS SPELL THEM, not a literal: XWayland
-        # reports `Google-chrome` where native Wayland reports
-        # `google-chrome` and BOTH are in a real store, so returning one
-        # spelling would leave the registry default free to start the
-        # browser a second time under the other.
-        return _mine if n else set()
+        return started
+
+
+def _start_browser(exe, profs):
+    """Start `exe` once per profile in `profs` (None: no profile named).
+    Returns how many were started."""
+    n = 0
+    for prof in profs:
+        if n:
+            # STAGGER. Chrome is a singleton per user-data-dir: the first
+            # invocation becomes the browser process and later ones hand
+            # their request to it over a socket that does not exist yet.
+            # Firing both in the same second is a race, and the loser does
+            # not restore its session. Observed on manifold, where two
+            # profiles were launched in the same second and only one came
+            # back with its windows.
+            time.sleep(CHROME_STAGGER)
+        argv = ([exe] + CHROME_FLAGS
+                + ([f"--profile-directory={prof}"] if prof else []))
+        _announce("launch  " + " ".join([os.path.basename(exe)] + argv[1:]))
+        app_spawn(argv, _SPAWN_WATCH)
+        n += 1
+    return n
 
 
 class MuxPlugin(WindowPlugin):

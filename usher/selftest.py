@@ -4713,6 +4713,61 @@ def _t_chrome_probe_watcher(ck, _v):
         shutil.rmtree("/var/tmp/" + os.path.basename(_d))
 
 
+def _t_browsers(ck):
+    """ONE BROWSER AT A TIME (chrome.BROWSERS): a saved Chromium window
+    starts Chromium, never Google Chrome, and a live Chromium is not
+    evidence that Google Chrome is up. Measured on dragonfly 2026-12-29: a
+    throwaway Chromium window started a bare google-chrome (the profile
+    picker), which then kept the real one shut."""
+    chp = next(p for p in engine.plugins()
+               if p.owns({"app": "google-chrome", "title": "", "pid": -1}))
+    names = ("chrome_profiles_for", "_announce", "app_spawn")
+    saved = {n: getattr(engine, n) for n in names}
+    _rwhich = shutil.which
+    spawned, asked = [], []
+    try:
+        engine.chrome_profiles_for = lambda rows: asked.append(
+            sorted(r["app_id"] for r in rows)) or ["Default", "Profile 1"]
+        engine._announce = lambda *_a, **_k: None
+        engine.app_spawn = lambda argv, *_a, **_k: spawned.append(argv)
+        shutil.which = lambda c: f"/x/{c}"
+
+        def run(rows, live=()):
+            spawned.clear()
+            asked.clear()
+            got = chp.relaunch_missing(
+                rows, [dict(_trv(a, "t", pid=os.getpid(), vid=i))
+                       for i, a in enumerate(live)])
+            return got, [a[0] for a in spawned]
+        cr = {"app_id": "Chromium"}
+        gc = {"app_id": "google-chrome"}
+        got, exes = run([cr])
+        ck("a-chromium-window-starts-chromium-only",
+           exes == ["/x/chromium"] and got == {"Chromium"} and asked == [])
+        got, exes = run([gc], live=["Chromium"])
+        ck("a-live-chromium-does-not-keep-chrome-shut",
+           exes == ["/x/google-chrome", "/x/google-chrome"]
+           and got == {"google-chrome"} and asked == [["google-chrome"]])
+        got, exes = run([gc, cr], live=["Google-chrome"])
+        ck("a-live-chrome-of-either-spelling-keeps-only-chrome-shut",
+           exes == ["/x/chromium"] and got == {"Chromium"})
+        got, exes = run([gc, cr, {"app_id": "Chromium", "owner": 999}])
+        ck("each-browser-saved-is-started-with-only-its-rows",
+           sorted(exes) == ["/x/chromium", "/x/google-chrome",
+                            "/x/google-chrome"]
+           and got == {"google-chrome", "Chromium"}
+           and asked == [["google-chrome"]])
+        got, exes = run([{"app_id": "Chromium", "owner": 999}])
+        ck("another-accounts-browser-starts-nothing", exes == [] and not got)
+        shutil.which = lambda c: None
+        ck("no-executable-starts-nothing", run([gc, cr]) == (set(), []))
+    finally:
+        for n, f in saved.items():
+            setattr(engine, n, f)
+        shutil.which = _rwhich
+        engine._BROWSER_LAUNCHED_AT = 0.0
+
+
 def _t_size_slots(ck):
     """Within ITS OWN FAMILY a window takes the slot that remembers its
     size: the slots of one identity are interchangeable, so the size is a
@@ -21187,6 +21242,27 @@ def selftest():
     _real_lap = engine.last_active_profiles
     engine.last_active_profiles = lambda: None
     chrome._frames.clear()
+    # AND NOTHING THE SUITE DRIVES STARTS A REAL APP. app_spawn is the one
+    # place an app is started, and a test that reached it unstubbed started
+    # a real google-chrome on the developer's desktop (a mutation run on
+    # dragonfly 2026-12-30 opened the profile picker over the session). It
+    # REFUSES ONLY A START THAT WOULD BE REAL: the session spawn or Popen
+    # still the real one (a cell that stubs what is under it is passed
+    # through, as is an injected `watch`), and a check below fails if
+    # anything was refused.
+    _real_spawn = engine.app_spawn
+    _real_popen, _real_sspawn = engine.subprocess.Popen, engine._session_spawn
+    _spawn_tried = []
+
+    def _no_spawn(argv, watch=None, env=None):
+        real = (engine._session_spawn is _real_sspawn
+                if engine._SESSION_LAUNCH
+                else watch is None and engine.subprocess.Popen is _real_popen)
+        if real:
+            _spawn_tried.append(list(argv))
+            return None
+        return _real_spawn(argv, watch, env)
+    engine.app_spawn = _no_spawn
     engine.STATE = _scratch_state
     engine.SOURCES_FILE = _scratch_sources
     engine.DESK_FILE = _scratch_desk
@@ -21225,7 +21301,8 @@ def selftest():
                      _t_session_ready, _t_source_gone,
                      _t_own_login_wait,
                      _t_relaunch, _t_chrome, _t_chrome_sizes,
-                     _t_chrome_styles, _t_chrome_probe, _t_learn,
+                     _t_chrome_styles, _t_chrome_probe,
+                     _t_browsers, _t_learn,
                      _t_geometry, _t_placement, _t_snapshots, _t_undo,
                      _t_profiles, _t_family_pairing,
                      _t_migration, _t_watcher, _t_displays, _t_focus,
@@ -21243,7 +21320,12 @@ def selftest():
                 ck(f"{area.__name__}-RAISED-{type(e).__name__}", False)
                 print(f"selftest: {area.__name__} raised "
                       f"{type(e).__name__}: {e}", file=sys.stderr)
+        ck("nothing-the-suite-drove-started-a-real-app", not _spawn_tried)
+        if _spawn_tried:
+            print(f"selftest: a test reached app_spawn: {_spawn_tried[:3]}",
+                  file=sys.stderr)
     finally:
+        engine.app_spawn = _real_spawn
         engine.write_json = _real_wj
         engine.desk_grid = _real_dg
         engine.frame_inset = _real_fi
