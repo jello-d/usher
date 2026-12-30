@@ -125,9 +125,13 @@ every time you switched:
   window is followed across that boundary by the **tabs** it came back with,
   joining the previous session file to the new one. A window the session file
   cannot identify is not remembered at all, rather than being keyed on the
-  title it happens to be wearing. Starts the browser per profile, with
+  title it happens to be wearing. A window is named by its size, which
+  differs from the size Chrome records by a frame that depends on the
+  profile's "use system title bar and borders" setting, so the frame is
+  worked out per setting and remembered. Starts the browser with
   `--restore-last-session`, when the last session had Chrome windows and none
-  is running.
+  is running, once for each profile Chrome itself had open (its
+  `Local State`), however many.
 
   **App windows** (Chrome apps such as Gmail or Calendar, app-id
   `chrome-<id>-<profile>`) are started by their own desktop entries, after

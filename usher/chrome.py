@@ -38,6 +38,7 @@ store, none of it matchable.
 """
 import glob
 import hashlib
+import json
 import os
 import re
 import shlex
@@ -606,33 +607,107 @@ def chrome_window_sizes(path):
             if w in open_wins and s[0] > 0 and s[1] > 0}
 
 
-_size_cache = {"sig": None, "map": {}}
+_size_cache = {"sig": None, "map": {}, "styles": {}}
+
+
+def _session_sizes_load():
+    """Fill _size_cache from the current session files, when they changed:
+    each open window's size, and the FRAME STYLE of the profile it is in."""
+    sig = session_sig()
+    if sig == _size_cache["sig"]:
+        return
+    merged, styles = {}, {}
+    for f in session_files():
+        style = frame_style(os.path.dirname(os.path.dirname(f)))
+        try:
+            for w, sz in chrome_window_sizes(f).items():
+                merged[str(w)] = sz
+                styles[str(w)] = style
+        except Exception:                                  # noqa: BLE001
+            continue
+    _size_cache["sig"] = sig
+    _size_cache["map"] = merged
+    _size_cache["styles"] = styles
 
 
 def chrome_session_sizes():
     """{window id (str): (width, height)} across profiles' current sessions,
     cached on the session signature."""
-    sig = session_sig()
-    if sig != _size_cache["sig"]:
-        merged = {}
-        for f in session_files():
-            try:
-                for w, sz in chrome_window_sizes(f).items():
-                    merged[str(w)] = sz
-            except Exception:                              # noqa: BLE001
-                continue
-        _size_cache["sig"] = sig
-        _size_cache["map"] = merged
+    _session_sizes_load()
     return _size_cache["map"]
+
+
+def chrome_session_styles():
+    """{window id (str): frame style} for the same windows as
+    chrome_session_sizes (see frame_style)."""
+    _session_sizes_load()
+    return _size_cache["styles"]
+
+
+_style_cache = {}
+
+
+def frame_style(prof_dir):
+    """How this PROFILE draws its windows' frame: "system" (the system
+    title bar and borders), "custom" (Chrome draws its own), "default"
+    (the profile never chose: Chrome's default), or None when its
+    Preferences cannot be read. Cached on the file's mtime.
+
+    IT IS A PER-PROFILE SETTING (`browser.custom_chrome_frame`), and the
+    frame between a live window's size and the size Chrome records depends
+    on it: measured on dragonfly 2026-12-30, +44,+71 for Default ("system")
+    and -32,-42 for Profile 1 ("default"). One frame per box named Default's
+    windows and never Profile 1's, so that window was never learned and its
+    profile never started again."""
+    path = os.path.join(prof_dir, "Preferences")
+    try:
+        mt = os.path.getmtime(path)
+    except OSError:
+        return None
+    hit = _style_cache.get(path)
+    if hit and hit[0] == mt:
+        return hit[1]
+    try:
+        with open(path, encoding="utf-8") as f:
+            d = json.load(f)
+        v = (d.get("browser") or {}).get("custom_chrome_frame") \
+            if isinstance(d, dict) else None
+        style = {True: "custom", False: "system"}.get(v, "default")
+    except (OSError, ValueError, AttributeError):
+        style = None
+    _style_cache[path] = (mt, style)
+    return style
+
+
+def last_active_profiles(local_state=None):
+    """The profile directories Chrome had open when it last ran, in its own
+    order, from `profile.last_active_profiles` in Local State: the record
+    Chrome itself restores from. None when it cannot be read (no answer,
+    not "none were open"); only names that are a directory here."""
+    root = os.path.expanduser("~/.config/google-chrome")
+    path = local_state or os.path.join(root, "Local State")
+    try:
+        with open(path, encoding="utf-8") as f:
+            d = json.load(f)
+        names = d["profile"]["last_active_profiles"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    if not isinstance(names, list):
+        return None
+    base = os.path.dirname(path)
+    return [n for n in names if isinstance(n, str) and n
+            and os.path.isdir(os.path.join(base, n))]
 
 
 def chrome_frame(live, recorded):
     """The constant (dw, dh) between a live window's size and the size
     Chrome records for it, or None. PURE.
 
-    IT IS THE FRAME, and it is constant per box: measured +44,+71 on
-    dragonfly 2026-11-12 for both of a profile's windows, and +44,+71 on
-    manifold a month earlier. DERIVED BY VOTE rather than hard-coded, since
+    IT IS THE FRAME, and it is constant per FRAME STYLE (frame_style), so
+    the caller votes once per style: measured +44,+71 for a profile with
+    the system title bar on dragonfly and manifold, and -32,-42 for one
+    that left Chrome's own frame on. DERIVED BY VOTE rather than hard-coded,
+    since
     a theme or scale can move it: every live size against every recorded
     one, and the true difference is the only one most pairs agree on. Two
     votes at least, and a clear winner, or the answer is no answer."""
@@ -649,9 +724,12 @@ def chrome_frame(live, recorded):
     return ranked[0][0]
 
 
-# The frame last derived, for a pass that cannot derive one (one window,
-# say), and our live chrome views' sizes, by view id, as last listed.
-_frame = [None]
+# The frame last derived PER FRAME STYLE, for a pass that cannot derive
+# one (a style with one window, say), and our live chrome views' sizes, by
+# view id, as last listed. The engine persists _frames (a style with one
+# window can only use one derived earlier, perhaps in another session).
+# Mutated, never rebound.
+_frames = {}
 _live_sizes = {}
 SIZE_TOL = 1    # px: Chrome restores and records a window's size exactly
 
@@ -682,15 +760,13 @@ def claim_by_size(views):
     uniqueness nudge is what keeps that rare. Writes the cache
     `window_slot` reads, so a claim lasts the view's life."""
     rec = chrome_session_sizes()
+    styles = chrome_session_styles()
     sizes = {vid: (round(s[0]), round(s[1])) for vid, s in views
              if vid is not None and s and s[0] and s[1]}
     _live_sizes.clear()
     _live_sizes.update(sizes)
-    f = chrome_frame(list(sizes.values()), list(rec.values()))
-    if f:
-        _frame[0] = f
-    f = f or _frame[0]
-    if not f or not rec:
+    frames = _style_frames(rec, styles, list(sizes.values()))
+    if not frames or not rec:
         return []
     held = {_slot_cache[v][len(_CHROME_SLOT):] for v in sizes
             if v in _slot_cache}
@@ -699,13 +775,34 @@ def claim_by_size(views):
     for vid, sz in sizes.items():
         if vid in _slot_cache:
             continue
-        want = (sz[0] - f[0], sz[1] - f[1])
-        ids = [i for i, s in free.items() if _fits(s, want)]
+        # A MATCH IN ANY STYLE, each against its own frame; two in
+        # different styles are a tie like any other and name nothing
+        ids = [i for i, s in free.items() if styles.get(i) in frames
+               and _fits(s, (sz[0] - frames[styles.get(i)][0],
+                             sz[1] - frames[styles.get(i)][1]))]
         twins = [o for o, osz in sizes.items()
                  if o != vid and o not in _slot_cache and _fits(osz, sz)]
         if len(ids) == 1 and not twins:
             _slot_cache[vid] = chrome_slot(ids[0])
             out.append(vid)
+    return out
+
+
+def _style_frames(rec, styles, live):
+    """{frame style: frame} for this pass: voted per style over that
+    style's recorded windows (chrome_frame), else the one derived earlier
+    (_frames, which a vote updates). A style with no frame either way
+    names none of its windows, which is the safe direction."""
+    groups = {}
+    for i, s in rec.items():
+        groups.setdefault(styles.get(i), []).append(s)
+    out = {}
+    for style, sizes in groups.items():
+        f = chrome_frame(live, sizes)
+        if f:
+            _frames[style] = f
+        if _frames.get(style):
+            out[style] = _frames[style]
     return out
 
 

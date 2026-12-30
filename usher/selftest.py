@@ -4201,7 +4201,10 @@ def _t_chrome_sizes(ck):
     live one being that plus a constant frame (+44,+71 on two boxes a month
     apart)."""
     import tempfile
-    _rss = chrome.chrome_session_sizes
+    _rss, _rsst = chrome.chrome_session_sizes, chrome.chrome_session_styles
+    # NO STYLES unless a cell plants them: the real reader would read this
+    # box's profiles, and every recorded window here is of one style (None)
+    chrome.chrome_session_styles = lambda: {}
     _rwo = engine.window_origin
     _rsi = engine._single_id
     try:
@@ -4234,7 +4237,7 @@ def _t_chrome_sizes(ck):
         def _claim(rec, views, cached=None):
             chrome.chrome_session_sizes = lambda: rec
             chrome._slot_cache.clear()
-            chrome._frame[0] = None
+            chrome._frames.clear()
             chrome._slot_cache.update(cached or {})
             got = chrome.claim_by_size(views)
             return got, dict(chrome._slot_cache)
@@ -4270,7 +4273,7 @@ def _t_chrome_sizes(ck):
         got, c = _claim({"1": (2483, 1631)}, [(36, (2527, 1702))])
         ck("size-without-a-frame-claims-nothing", got == [])
         # ...unless one was derived earlier this process.
-        chrome._frame[0] = (44, 71)
+        chrome._frames[None] = (44, 71)
         chrome.chrome_session_sizes = lambda: {"1": (2483, 1631)}
         chrome._slot_cache.clear()
         ck("size-uses-a-frame-derived-earlier",
@@ -4310,7 +4313,7 @@ def _t_chrome_sizes(ck):
         def _fresh():
             chrome.chrome_session_sizes = lambda: R
             chrome._slot_cache.clear()
-            chrome._frame[0] = None
+            chrome._frames.clear()
 
         _fresh()
         try:
@@ -4370,7 +4373,7 @@ def _t_chrome_sizes(ck):
            == {_TLa: (2527, 1702)})
         chrome.chrome_session_sizes = lambda: R
         chrome._slot_cache.clear()
-        chrome._frame[0] = None
+        chrome._frames.clear()
         rows = [{"identifier": _TLa, "app_id": "google-chrome",
                  "title": "Dash"},
                 {"identifier": _TLb, "app_id": "google-chrome",
@@ -4392,11 +4395,173 @@ def _t_chrome_sizes(ck):
            and len(set(_dig)) == 3)
     finally:
         chrome.chrome_session_sizes = _rss
+        chrome.chrome_session_styles = _rsst
         engine.window_origin = _rwo
         engine._single_id = _rsi
         chrome._slot_cache.clear()
         chrome._live_sizes.clear()
-        chrome._frame[0] = None
+        chrome._frames.clear()
+
+
+def _t_chrome_styles(ck):
+    """THE FRAME IS PER FRAME STYLE, which is per PROFILE: measured on
+    dragonfly 2026-12-30, +44,+71 for a profile with the system title bar
+    and -32,-42 for one on Chrome's own frame. One frame per box named only
+    the first profile's windows. And the profiles a login starts are the
+    ones Chrome had open (Local State), not the ones usher had named."""
+    names = ("chrome_session_sizes", "chrome_session_styles",
+             "session_files", "session_sig")
+    saved = {n: getattr(chrome, n) for n in names}
+    _d = tempfile.mkdtemp(prefix="usher-sty-", dir="/var/tmp")
+    try:
+        def _claim(rec, styles, views, frames=None):
+            chrome.chrome_session_sizes = lambda: rec
+            chrome.chrome_session_styles = lambda: styles
+            chrome._slot_cache.clear()
+            chrome._frames.clear()
+            chrome._frames.update(frames or {})
+            return sorted(chrome.claim_by_size(views))
+        # Default: system frame (+44,+71), two windows; Profile 1: its own
+        # frame (-32,-42), two windows. Every one is named.
+        rec = {"1": (2382, 1607), "2": (2502, 1517),
+               "3": (2447, 1504), "4": (2000, 1300)}
+        sty = {"1": "system", "2": "system", "3": "default", "4": "default"}
+        live = [(90, (2426, 1678)), (92, (2546, 1588)),
+                (100, (2415, 1462)), (101, (1968, 1258))]
+        ck("each-frame-style-names-its-own-windows",
+           _claim(rec, sty, live) == [90, 92, 100, 101]
+           and chrome._slot_cache.get(100) == "chrome:win:3")
+        ck("a-vote-is-kept-per-style",
+           chrome._frames == {"system": (44, 71), "default": (-32, -42)})
+        # THE MEASURED CASE: Profile 1 down to ONE window. A frame derived
+        # earlier names it; with none, it stays unnamed (one pair is not
+        # evidence) and the other style is unaffected.
+        rec1 = {k: rec[k] for k in ("1", "2", "3")}
+        ck("a-one-window-style-uses-its-frame-derived-earlier",
+           _claim(rec1, sty, live[:3], {"default": (-32, -42)})
+           == [90, 92, 100])
+        ck("a-one-window-style-with-no-frame-stays-unnamed",
+           _claim(rec1, sty, live[:3]) == [90, 92])
+        # ONE FRAME FOR ALL (the old rule) is the control: it names the
+        # majority style and never the other
+        ck("one-frame-for-every-style-misses-the-minority",
+           _claim(rec1, {}, live[:3], {None: (44, 71)}) == [90, 92])
+        # A MATCH IN TWO STYLES IS A TIE: names nothing
+        ck("a-match-in-two-styles-names-nothing",
+           100 not in _claim({"1": (2382, 1607), "2": (2502, 1517),
+                              "3": (2447, 1504), "5": (2371, 1391)},
+                             dict(sty, **{"5": "system"}), live[:3],
+                             {"default": (-32, -42)}))
+        _t_chrome_style_files(ck, _d)
+        _t_chrome_frame_record(ck, _d, _claim, rec1, sty, live)
+    finally:
+        for n, f in saved.items():
+            setattr(chrome, n, f)
+        chrome._slot_cache.clear()
+        chrome._frames.clear()
+        chrome._size_cache["sig"] = None
+        shutil.rmtree("/var/tmp/" + os.path.basename(_d))
+
+
+def _t_chrome_style_files(ck, d):
+    """frame_style reads a profile's Preferences; the session reader
+    tags each window with its profile's style; last_active_profiles reads
+    Local State; chrome_profiles_for prefers it."""
+    prof = os.path.join(d, "Prof")
+    os.makedirs(os.path.join(prof, "Sessions"))
+    pref = os.path.join(prof, "Preferences")
+
+    def _pref(blob, mt):
+        with open(pref, "w") as f:
+            f.write(blob)
+        os.utime(pref, (mt, mt))
+    _pref(json.dumps({"browser": {"custom_chrome_frame": False}}), 100)
+    _a = chrome.frame_style(prof)
+    _pref(json.dumps({"browser": {"custom_chrome_frame": True}}), 200)
+    _b = chrome.frame_style(prof)
+    _pref(json.dumps({"browser": {}}), 300)
+    _c = chrome.frame_style(prof)
+    _pref("not json", 400)
+    _e = chrome.frame_style(prof)
+    ck("a-profiles-frame-style-is-read-from-its-preferences",
+       (_a, _b, _c, _e) == ("system", "custom", "default", None)
+       and chrome.frame_style(os.path.join(d, "nope")) is None)
+    _pref(json.dumps({"browser": {"custom_chrome_frame": True}}), 500)
+    sf = os.path.join(prof, "Sessions", "Session_1")
+    with open(sf, "wb") as f:
+        f.write(chrome.snss_build([(11, 1, "u1", "A")],
+                                  bounds={11: (2447, 1504)}))
+    chrome.session_files = lambda: [sf]
+    chrome.session_sig = lambda: ("sty", sf)
+    chrome._size_cache["sig"] = None
+    # THE LOADER ITSELF: the readers above it are the sandbox's stubs
+    chrome._session_sizes_load()
+    ck("each-recorded-window-carries-its-profiles-style",
+       chrome._size_cache["styles"] == {"11": "custom"}
+       and chrome._size_cache["map"] == {"11": (2447, 1504)})
+    ls = os.path.join(d, "Local State")
+
+    def _ls(blob):
+        with open(ls, "w") as f:
+            f.write(blob)
+    _ls(json.dumps({"profile": {"last_active_profiles":
+                                ["Prof", "Gone", 7]}}))
+    _ok = chrome.last_active_profiles(ls)
+    _ls(json.dumps({"profile": {}}))
+    _none = chrome.last_active_profiles(ls)
+    _ls(json.dumps({"profile": {"last_active_profiles": []}}))
+    _empty = chrome.last_active_profiles(ls)
+    ck("chrome-says-which-profiles-were-open",
+       _ok == ["Prof"] and _none is None and _empty == []
+       and chrome.last_active_profiles(os.path.join(d, "x")) is None)
+    _rla, _rpm = engine.last_active_profiles, engine.chrome_profile_map
+    try:
+        engine.chrome_profile_map = lambda: {}
+        row = [{"app_id": "google-chrome", "key": "chrome:win:1"}]
+        engine.last_active_profiles = lambda: ["Default", "Profile 1"]
+        _two = engine.chrome_profiles_for(row)
+        engine.last_active_profiles = lambda: None
+        _fall = engine.chrome_profiles_for(row)
+        ck("a-login-starts-every-profile-chrome-had-open",
+           _two == ["Default", "Profile 1"] and _fall == [None])
+    finally:
+        engine.last_active_profiles, engine.chrome_profile_map = _rla, _rpm
+
+
+def _t_chrome_frame_record(ck, d, claim, rec1, sty, live):
+    """A frame derived per style is KEPT ACROSS RUNS (claim_chrome_sizes),
+    so a style down to one window is still named after a restart."""
+    _rstate = engine.STATE
+    try:
+        engine.STATE = d
+        engine._FRAMES_FROM[0] = None
+        rec = dict(rec1, **{"4": (2000, 1300)})
+        chrome.chrome_session_sizes = lambda: rec
+        chrome.chrome_session_styles = lambda: sty
+        chrome._slot_cache.clear()
+        chrome._frames.clear()
+        engine.claim_chrome_sizes(live)
+        _rec = engine.json_object(engine.chrome_frames_path())
+        ck("a-derived-frame-is-recorded",
+           _rec == {"system": [44, 71], "default": [-32, -42]})
+        # A NEW RUN: nothing in memory, the style down to one window
+        chrome.chrome_session_sizes = lambda: rec1
+        chrome._slot_cache.clear()
+        chrome._frames.clear()
+        engine._FRAMES_FROM[0] = None
+        ck("a-recorded-frame-names-a-lone-window-next-run",
+           sorted(engine.claim_chrome_sizes(live[:3])) == [90, 92, 100])
+        # CONTROL: the same run with no record names it not
+        if os.path.exists(engine.chrome_frames_path()):
+            os.unlink(engine.chrome_frames_path())
+        chrome._slot_cache.clear()
+        chrome._frames.clear()
+        engine._FRAMES_FROM[0] = None
+        ck("without-the-record-the-lone-window-is-unnamed",
+           sorted(engine.claim_chrome_sizes(live[:3])) == [90, 92])
+    finally:
+        engine.STATE = _rstate
+        engine._FRAMES_FROM[0] = None
 
 
 def _t_size_slots(ck):
@@ -20867,7 +21032,12 @@ def selftest():
     # browser, and a check would answer differently on every box.
     _real_ss = chrome.chrome_session_sizes
     chrome.chrome_session_sizes = lambda: {}
-    chrome._frame[0] = None
+    _real_sst = chrome.chrome_session_styles
+    chrome.chrome_session_styles = lambda: {}
+    # NOR WHICH PROFILES THIS BOX'S CHROME HAD OPEN (Local State)
+    _real_lap = engine.last_active_profiles
+    engine.last_active_profiles = lambda: None
+    chrome._frames.clear()
     engine.STATE = _scratch_state
     engine.SOURCES_FILE = _scratch_sources
     engine.DESK_FILE = _scratch_desk
@@ -20905,7 +21075,8 @@ def selftest():
                      _t_launch_source, _t_network_hold,
                      _t_session_ready, _t_source_gone,
                      _t_own_login_wait,
-                     _t_relaunch, _t_chrome, _t_chrome_sizes, _t_learn,
+                     _t_relaunch, _t_chrome, _t_chrome_sizes,
+                     _t_chrome_styles, _t_learn,
                      _t_geometry, _t_placement, _t_snapshots, _t_undo,
                      _t_profiles, _t_family_pairing,
                      _t_migration, _t_watcher, _t_displays, _t_focus,
@@ -20929,7 +21100,9 @@ def selftest():
         engine.frame_inset = _real_fi
         engine.deco_shadow = _real_ds
         chrome.chrome_session_sizes = _real_ss
-        chrome._frame[0] = None
+        chrome.chrome_session_styles = _real_sst
+        engine.last_active_profiles = _real_lap
+        chrome._frames.clear()
         chrome._live_sizes.clear()
         chrome._size_cache["sig"] = None
         engine.STATE = _real_state

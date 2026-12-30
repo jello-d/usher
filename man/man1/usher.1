@@ -718,10 +718,13 @@ keys a window by its SessionID, read from the browser's own session file. That
 id is fresh every time Chrome restarts, so a window is followed across the
 boundary by the TABS it came back with, joining the previous session file to
 the new one. A window Chrome has not recorded (an incognito or guest window
-never is) has no identity here and is not remembered at all. Starts the
-browser per profile, with
+never is) has no identity here and is not remembered at all. A window is
+named by its size, less a frame that depends on the profile's title bar
+setting, so the frame is worked out per setting and remembered. Starts the
+browser with
 .BR --restore-last-session ,
-when the last session had Chrome windows and none is running.
+when the last session had Chrome windows and none is running, once for each
+profile Chrome itself had open (its Local State).
 .IP
 APP WINDOWS (Chrome apps such as Gmail, app-id
 .IR chrome-<id>-<profile> )

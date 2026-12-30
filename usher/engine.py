@@ -47,7 +47,7 @@ from datetime import date
 from .chrome import (CHROME_FLAGS, CHROME_STAGGER, browser_pids,
                      strip_counts, after_browser, app_window_argv,
                      is_app_window_argv, is_app_window_id,
-                     claim_by_size,
+                     claim_by_size, last_active_profiles,
                      browser_started, chrome_bind_windows, chrome_profile_map,
                      chrome_slot, chrome_window_group_ids, chrome_window_tabs,
                      is_chrome, is_chrome_slot, recorded_window_ids,
@@ -57,7 +57,7 @@ from .chrome import (CHROME_FLAGS, CHROME_STAGGER, browser_pids,
 # name so a test can stub `toplevels.list_toplevels` and have the engine see
 # it: a name imported here would be a snapshot, which is the stale-copy hazard
 # the package split already records for EXCLUDE_ERRORS and _PLUGINS.
-from . import ready, stacking, toplevels
+from . import chrome, ready, stacking, toplevels
 
 # pywayfire is needed only to talk to the live compositor, and is guarded so the
 # module still imports (and `usher selftest` runs) without it.
@@ -2454,10 +2454,20 @@ def json_object(path):
 
 
 def chrome_profiles_for(saved):
-    """The profile directories to start, one per profile that actually had a
-    window last session, in first-seen order. Falls back to a single unnamed
-    launch (Chrome's own choice, possibly the picker) when nothing can be
-    matched: no worse than before, and only when there is nothing to go on."""
+    """The profile directories to start: the ones Chrome itself had open
+    when it last ran (chrome.last_active_profiles), however many.
+
+    CHROME'S OWN RECORD, NOT OURS. This used to be derived from the saved
+    windows usher had IDENTIFIED, so a window usher could not name (its
+    profile's frame differed: see chrome.frame_style) took its profile with
+    it: Profile 1 was not started at two logins on dragonfly 2026-12-29.
+
+    Only when that record cannot be read: one per profile a saved window
+    maps to, in first-seen order, else a single unnamed launch (Chrome's
+    own choice, possibly the picker)."""
+    active = last_active_profiles()
+    if active:
+        return active
     pm = chrome_profile_map()
     out = []
     for w in saved:
@@ -2950,9 +2960,47 @@ def note_chrome_sizes(views):
     title. Returns the view ids claimed. Never raises: a failure here leaves
     the windows unnamed (PENDING) for this pass."""
     try:
-        return claim_by_size(chrome_size_pool(views))
+        return claim_chrome_sizes(chrome_size_pool(views))
     except Exception:                                      # noqa: BLE001
         return []
+
+
+def chrome_frames_path():
+    """Where this account keeps the frame derived per FRAME STYLE
+    (chrome.frame_style). In STATE, like the tab record."""
+    return os.path.join(STATE, "chrome-frames.json")
+
+
+_FRAMES_FROM = [None]   # the path chrome._frames was last loaded from
+
+
+def claim_chrome_sizes(pool):
+    """chrome.claim_by_size, with the frames it derives KEPT ACROSS RUNS.
+
+    A STYLE WITH ONE WINDOW CAN NEVER BE VOTED (one pair is no evidence),
+    so it can only use a frame derived while it had two or more, perhaps
+    in an earlier session: without the record, a profile that is down to
+    one window would lose its name at every restart. A frame is written
+    only when a vote changes it, and a stored one only fills a style this
+    process has not voted on."""
+    path = chrome_frames_path()
+    if _FRAMES_FROM[0] != path:
+        for k, v in (json_object(path) or {}).items():
+            if (isinstance(v, list) and len(v) == 2
+                    and all(isinstance(n, int) for n in v)):
+                chrome._frames.setdefault(k, tuple(v))
+        _FRAMES_FROM[0] = path
+    before = dict(chrome._frames)
+    got = claim_by_size(pool)
+    if chrome._frames != before:
+        blob = {k: list(v) for k, v in chrome._frames.items()
+                if isinstance(k, str)}
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            write_json(path, json.dumps(blob, sort_keys=True))
+        except OSError as e:
+            logline(f"chrome: the frame record could not be written ({e})")
+    return got
 
 
 def log_title(v):
@@ -7724,8 +7772,9 @@ def source_window_lines(rows, pids=None, resolve=None, uid=None,
         # SIZES FIRST, relayed by the owner (this side's protocol has no
         # geometry): see chrome.claim_by_size.
         try:
-            claim_by_size([(tl, (sizes or {})[tl]) for tl, v in views
-                           if is_chrome(v["app-id"]) and tl in (sizes or {})])
+            claim_chrome_sizes([(tl, (sizes or {})[tl]) for tl, v in views
+                                if is_chrome(v["app-id"])
+                                and tl in (sizes or {})])
         except Exception:                                  # noqa: BLE001
             pass
     for tlid, v in views:
