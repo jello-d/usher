@@ -10140,6 +10140,45 @@ def connectivity(run=None):
     return None
 
 
+def output_power(run=None):
+    """({output name: True if powered on}, why) from wlopm, which reads
+    wlr-output-power-management: the compositor's own record of DPMS.
+
+    A DARK OUTPUT IS NOT A DISABLED ONE. wayfire keeps a powered-off output
+    in its layout at its size, while wlr-output-management (wlr-randr,
+    hwdp) reports it `Enabled: no`, so anything resolved against "what is
+    switched on" changes at every sleep and wake although no display did.
+    This is how usher tells those apart.
+
+    `why` is empty only when the answer is trustworthy; a sentence, with
+    an empty dict, when wlopm is missing or answered in a shape we do not
+    know. A caller that cannot tell must say so, never assume "on"."""
+    try:
+        r = (run or subprocess.run)(
+            ["wlopm", "--json"], capture_output=True, text=True, timeout=3,
+            stdin=subprocess.DEVNULL)
+    except FileNotFoundError:
+        return {}, "no wlopm on PATH"
+    except (OSError, subprocess.SubprocessError) as e:
+        return {}, f"could not run wlopm: {e}"
+    if r.returncode:
+        err = (r.stderr or "").strip().splitlines() or ["no detail"]
+        return {}, f"wlopm exited {r.returncode}: {err[0]}"
+    try:
+        rows = json.loads(r.stdout or "")
+        out = {}
+        for row in rows:
+            if not isinstance(row, dict):
+                raise ValueError("an output that is not an object")
+            mode = row["power-mode"]
+            if mode not in ("on", "off"):
+                raise ValueError(f"power-mode {mode!r}")
+            out[str(row["output"])] = mode == "on"
+    except (ValueError, TypeError, KeyError) as e:
+        return {}, f"wlopm answered in a shape usher does not know: {e}"
+    return out, ""
+
+
 def network_ready(value):
     """Is this verdict a reason to start an app that needs the network?
 

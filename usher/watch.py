@@ -224,6 +224,10 @@ ADOPT_ASK_WAIT = 6.0
 # How long the outputs' sizes must hold before a surface map that changed
 # is read as an edit rather than as a monitor still being laid out.
 SURFACE_SETTLE = 3.0
+# How long after an output was last seen powered off (DPMS) a changed
+# surface map is still not judged: hwdp may answer from just before the
+# wake, and that answer must not read as an edit.
+POWER_SETTLE = 3.0
 # How often a network hold asks NetworkManager whether the network is full.
 # One bounded subprocess per tick, and only while something is held.
 NET_POLL = 2.0
@@ -638,6 +642,10 @@ class Watcher:
         # a map is only judged once they have held (SURFACE_SETTLE).
         self.surface_geo, self.surface_geo_at = None, 0.0
         self.surface_fresh_owed = False
+        # when an output was last seen powered off, and whether the dark
+        # hold has been said (_surface_dark)
+        self.dark_seen_at, self.dark_said = 0.0, None
+        self.power_why_said = None
         # pins not yet followed to a map edited while no worker was up
         self.start_follow_due = True
         # (vid, slot key) pairs we have already SAID were refused, so the
@@ -2851,6 +2859,15 @@ class Watcher:
                     unsettled = True
             except Exception:                              # noqa: BLE001
                 unsettled = True
+        # A MAP THAT CHANGED BECAUSE A SCREEN WENT DARK IS NOT AN EDIT, and
+        # it is not even a new baseline: the map comes back when the screen
+        # wakes, and only a comparison with the map from before the sleep
+        # tells an edit made in the dark from none (_surface_dark).
+        if sig == self.surface_sig:
+            self.dark_said = None
+        elif self._surface_dark(
+                now, None if geo is None else {g[0] for g in geo}):
+            return
         with self.lock:
             if unsettled:
                 self.surface_sig, self.surface_sig_for = sig, prof
@@ -2890,6 +2907,45 @@ class Watcher:
             self._follow_pins(what)
         n = self._sweep()
         logline(f"{what}: re-placing {n} window(s)")
+
+    def _surface_dark(self, now, names=None):
+        """True while a surface map that changed must not be judged,
+        because an output the compositor still has (`names`, None for any)
+        is powered off, or was within POWER_SETTLE.
+
+        DPMS IS NOT A DISPLAY CHANGE. hwdp resolves surfaces against the
+        outputs reported switched on, and a powered-off output reports
+        `Enabled: no`, so its surfaces vanish at every sleep and return at
+        every wake while wayfire keeps the output at its size and nothing
+        else changes (dragonfly 2026-12-30: four sleeps and wakes, four
+        desk sweeps, each within 4s of vigilance's crossing). Asked only
+        when the map differs from the baseline, so one wlopm per poll while
+        dark and none otherwise. Power that cannot be read is said once,
+        and the map is judged as before."""
+        try:
+            power, why = engine.output_power()
+        except Exception as e:                             # noqa: BLE001
+            power, why = {}, f"could not read output power: {e}"
+        if why:
+            if self.power_why_said != why:
+                self.power_why_said = why
+                logline(f"output power unknown ({why}): a screen put to "
+                        f"sleep will read as a surface map edit")
+            return False
+        dark = sorted(n for n, on in power.items()
+                      if not on and (names is None or n in names))
+        self.power_why_said = None
+        if dark:
+            # ONE LINE A SLEEP: a dark spell is asked about every poll, so a
+            # line is owed only when the set of dark outputs changes; a map
+            # back at its baseline, or nothing dark, ends the spell.
+            if self.dark_said != dark:
+                logline(f"{', '.join(dark)} powered off: the surface map is "
+                        f"not judged until it wakes")
+            self.dark_said, self.dark_seen_at = dark, now
+            return True
+        self.dark_said = None
+        return now - self.dark_seen_at < POWER_SETTLE
 
     def _poll_outputs(self, cap):
         """Notice an output arriving or leaving, because the COMPOSITOR DOES

@@ -628,6 +628,12 @@ Move a surface to another panel and its windows follow it, laid out where they
 sat in it; usher notices the edit within a few seconds, holds learning (so
 windows still at their old positions are not re-labelled), and re-places
 everything. Rename or delete a surface and its windows keep their rects.
+A screen put to sleep (DPMS) is not an edit, although hwdp stops listing its
+surfaces while it is dark: usher reads each output's power state with
+`wlopm` and does not judge the map until every output is awake, then
+compares it with the map from before the sleep, so an edit made in the dark
+is still applied. Without `wlopm` it says so in its log, and every sleep and
+wake reads as an edit.
 
 **Seeded windows are laid out, in a fixed order.** A window placed from a
 surface rather than from a learned slot is a guess, and three rules apply in

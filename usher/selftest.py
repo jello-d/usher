@@ -91,6 +91,7 @@ _real_logline = engine.logline
 _REAL_DESK_GRID = engine.desk_grid
 _REAL_FRAME_INSET = engine.frame_inset
 _REAL_DECO_SHADOW = engine.deco_shadow
+_REAL_OUTPUT_POWER = engine.output_power
 
 
 @contextlib.contextmanager
@@ -7435,6 +7436,100 @@ def _own_halves_cells(ck):
     finally:
         (engine.plugins, engine.desktop_relaunch_missing, engine.ipc,
          engine.source_trigger, engine.source_trigger_plan) = real
+
+
+def _t_dark_surfaces(ck, w, sock, sm, s4, swept, wmod):
+    """A screen put to sleep is not a surface map edit (engine.output_power,
+    Watcher._surface_dark). `sm[0]` is the map the poll reads, `swept` the
+    sweep record; the caller restores the stubs it set."""
+    power = [({"eDP-1": True}, "")]
+    lines = []
+    _rpw, _rlog = engine.output_power, wmod.logline
+    engine.output_power = lambda run=None: power[0]
+    wmod.logline = lines.append
+    try:
+        sm[0] = (s4, "")
+        w._poll_surfaces(sock)
+        base, n0 = w.surface_sig, len(swept)
+        w.dark_seen_at, w.dark_said = 0.0, None
+        # ---- ASLEEP: the map empties, and nothing is judged ---------------
+        power[0] = ({"eDP-1": False}, "")
+        sm[0] = ({}, "")
+        w._poll_surfaces(sock)
+        w._poll_surfaces(sock)
+        ck("a-map-emptied-by-a-sleeping-screen-sweeps-nothing",
+           len(swept) == n0)
+        ck("the-dark-map-is-not-the-new-baseline", w.surface_sig == base)
+        ck("a-sleep-is-said-once",
+           sum("powered off" in m for m in lines) == 1)
+        # ---- WAKING: hwdp may still answer from the dark -------------------
+        power[0] = ({"eDP-1": True}, "")
+        w._poll_surfaces(sock)
+        ck("a-dark-map-read-just-after-the-wake-sweeps-nothing",
+           len(swept) == n0 and w.surface_sig == base)
+        w.dark_said = ["eDP-1"]       # as if the wake were never asked
+        sm[0] = (s4, "")
+        w.dark_seen_at -= wmod.POWER_SETTLE
+        w._poll_surfaces(sock)
+        ck("the-map-back-as-it-was-sweeps-nothing", len(swept) == n0)
+        # ---- AN EDIT MADE IN THE DARK is judged at the wake ----------------
+        power[0] = ({"eDP-1": False}, "")
+        sm[0] = (dict(s4, x=s4["main"]), "")
+        w._poll_surfaces(sock)
+        ck("an-edit-in-the-dark-waits", len(swept) == n0)
+        ck("the-next-sleep-is-said-again",
+           sum("powered off" in m for m in lines) == 2)
+        power[0] = ({"eDP-1": True}, "")
+        w.dark_seen_at -= wmod.POWER_SETTLE
+        w._poll_surfaces(sock)
+        ck("an-edit-in-the-dark-sweeps-at-the-wake", len(swept) == n0 + 1)
+        # ---- ONLY AN OUTPUT THE COMPOSITOR HAS holds the map ---------------
+        power[0] = ({"eDP-1": True, "DP-9": False}, "")
+        sm[0] = (s4, "")
+        w._poll_surfaces(sock)
+        ck("a-dark-output-the-compositor-lacks-holds-nothing",
+           len(swept) == n0 + 2)
+        # ---- POWER UNKNOWN: judged as before, and said once ----------------
+        power[0] = ({}, "no wlopm on PATH")
+        sm[0] = (dict(s4, x=s4["comms"]), "")
+        w._poll_surfaces(sock)
+        sm[0] = (s4, "")
+        w._poll_surfaces(sock)
+        ck("unknown-power-judges-the-map-as-before", len(swept) == n0 + 4)
+        ck("unknown-power-is-said-once",
+           sum("output power unknown" in m for m in lines) == 1)
+    finally:
+        engine.output_power, wmod.logline = _rpw, _rlog
+        w.dark_seen_at, w.dark_said, w.power_why_said = 0.0, None, None
+    _t_output_power(ck)
+
+
+def _t_output_power(ck):
+    """engine.output_power parses wlopm, and anything else is no answer."""
+    class _R:
+        def __init__(self, rc, out, err=""):
+            self.returncode, self.stdout, self.stderr = rc, out, err
+
+    def run_with(r):
+        def run(argv, **kw):
+            if isinstance(r, Exception):
+                raise r
+            return r
+        return run
+    real = _REAL_OUTPUT_POWER
+    ok = '[{"output": "eDP-1", "power-mode": "on"},' \
+         ' {"output": "DP-2", "power-mode": "off"}]'
+    ck("wlopm-json-is-read",
+       real(run_with(_R(0, ok))) == ({"eDP-1": True, "DP-2": False}, ""))
+    for nm, r in (("missing", FileNotFoundError()),
+                  ("exit", _R(1, "", "no output power manager")),
+                  ("exit-with-output", _R(1, ok, "half an answer")),
+                  ("not-json", _R(0, "eDP-1 on\n")),
+                  ("no-mode", _R(0, '[{"output": "eDP-1"}]')),
+                  ("odd-mode", _R(0, '[{"output": "e", "power-mode": "x"}]')),
+                  ("not-a-list", _R(0, '{"output": "e"}'))):
+        got = real(run_with(r))
+        ck(f"wlopm-{nm}-is-no-answer", got[0] == {} and bool(got[1]))
 
 
 def _t_family_pairing(ck):
@@ -18377,6 +18472,7 @@ def _t_displays(ck):
             ck("a-map-for-a-desk-hwdp-has-moved-to-is-not-an-edit",
                _swept3 == _sweep_before)
             engine.profile_id = lambda *a, **k: "DESK"
+            _t_dark_surfaces(ck, w, _rs, _sm, _s4, _swept3, _wmod)
             Watcher._follow_pins = _rfp
         finally:
             (engine.surface_map, engine.surface_default,
@@ -21241,6 +21337,9 @@ def selftest():
     # NOR WHICH PROFILES THIS BOX'S CHROME HAD OPEN (Local State)
     _real_lap = engine.last_active_profiles
     engine.last_active_profiles = lambda: None
+    # NOR WHETHER THIS BOX'S SCREENS ARE ASLEEP (wlopm): every output on
+    _real_power = engine.output_power
+    engine.output_power = lambda run=None: ({}, "")
     chrome._frames.clear()
     # AND NOTHING THE SUITE DRIVES STARTS A REAL APP. app_spawn is the one
     # place an app is started, and a test that reached it unstubbed started
@@ -21333,6 +21432,7 @@ def selftest():
         chrome.chrome_session_sizes = _real_ss
         chrome.chrome_session_styles = _real_sst
         engine.last_active_profiles = _real_lap
+        engine.output_power = _real_power
         chrome._frames.clear()
         chrome._live_sizes.clear()
         chrome._size_cache["sig"] = None

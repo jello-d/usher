@@ -694,6 +694,14 @@ desk's DEFAULT region
 scaled so it fills the same part of the target region. An undock takes the
 same path, so a window whose monitor has gone is not left parked out of sight.
 .PP
+A screen put to sleep (DPMS) is not a map edit. usher reads each output's
+power state with
+.BR wlopm (1)
+and does not judge the map while any output the compositor has is dark; at the
+wake it compares with the map from before the sleep. Without
+.BR wlopm ,
+the log says so and a sleep reads as an edit.
+.PP
 It is a SEED and not a projection. It applies only where a profile has no
 learned slot, and the moment the window is placed the capture loop learns its
 real geometry, which wins from then on. So arranging a window by hand at one
