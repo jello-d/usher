@@ -4564,6 +4564,155 @@ def _t_chrome_frame_record(ck, d, claim, rec1, sty, live):
         engine._FRAMES_FROM[0] = None
 
 
+def _t_chrome_probe(ck):
+    """RESIZE AND WATCH: a window of a title-bar style with no frame is
+    named by resizing it a few pixels and finding the ONE recorded window
+    Chrome records as changed by exactly that (measured on dragonfly
+    2026-12-30: -6,-6, recorded 2.6s later)."""
+    pm = chrome.probe_match
+    b = {"1": (2447, 1504), "2": (2382, 1607)}
+    ck("the-one-window-changed-by-the-delta-is-named",
+       pm(b, {"1": (2441, 1498), "2": (2382, 1607)}, (-6, -6)) == "1")
+    ck("two-changed-by-the-delta-name-nothing",
+       pm(b, {"1": (2441, 1498), "2": (2376, 1601)}, (-6, -6)) is None)
+    ck("no-change-or-another-change-names-nothing",
+       pm(b, b, (-6, -6)) is None
+       and pm(b, {"1": (2440, 1498), "2": b["2"]}, (-6, -6)) is None
+       and pm(b, dict(b, **{"9": (1, 1)}), (-6, -6)) is None)
+
+    pick = engine.frame_probe_pick
+
+    def _v(vid, w, h, **kw):
+        return dict(_trv("google-chrome", "t", pid=os.getpid(), vid=vid),
+                    geometry={"x": 0, "y": 0, "width": w, "height": h},
+                    **kw)
+    vs = [_v(100, 2415, 1462), _v(101, 2000, 1300)]
+    prev = {100: (2415, 1462), 101: (2000, 1300)}
+    rec = {"1": (2382, 1607), "3": (2447, 1504)}
+    sty = {"1": "system", "3": "default"}
+    ck("a-style-with-no-frame-asks-for-a-probe",
+       pick(vs, prev, set(), rec, sty, {"system": (44, 71)}, set())
+       == (100, (2409, 1456), (-6, -6)))
+    ck("every-style-framed-asks-nothing",
+       pick(vs, prev, set(), rec, sty,
+            {"system": (44, 71), "default": (-32, -42)}, set()) is None)
+    ck("a-held-recorded-window-asks-nothing",
+       pick(vs, prev, set(), rec, sty, {"system": (44, 71)}, {"3"})
+       is None)
+    ck("an-unknown-style-asks-nothing",
+       pick(vs, prev, set(), rec, {"1": "system"}, {"system": (44, 71)},
+            set()) is None)
+    ck("a-size-that-has-not-held-or-was-tried-is-not-probed",
+       pick(vs, {100: (1, 1), 101: (2000, 1300)}, set(), rec, sty, {},
+            set())[0] == 101
+       and pick(vs, prev, {100}, rec, sty, {}, set())[0] == 101
+       and pick([_v(100, 2415, 1462, fullscreen=True)], prev, set(), rec,
+                sty, {}, set()) is None)
+    ck("a-probe-size-never-clashes-with-another-window",
+       pick([vs[0], _v(102, 2409, 1456)], {**prev, 102: (2409, 1456)},
+            {102}, rec, sty, {}, set())
+       == (100, (2403, 1456), (-12, -6)))
+    _t_chrome_probe_check(ck)
+    _t_chrome_probe_watcher(ck, _v)
+
+
+def _t_chrome_probe_check(ck):
+    """frame_probe_check: each way a probe ends, and what "named" learns."""
+    names = ("chrome_session_sizes", "chrome_session_styles")
+    saved = {n: getattr(chrome, n) for n in names}
+    _rstate = engine.STATE
+    _d = tempfile.mkdtemp(prefix="usher-prb-", dir="/var/tmp")
+    try:
+        engine.STATE = _d
+        after = {"1": (2382, 1607), "3": (2441, 1498)}
+        chrome.chrome_session_sizes = lambda: after
+        chrome.chrome_session_styles = lambda: {"1": "system",
+                                                "3": "default"}
+        chrome._slot_cache.clear()
+        chrome._frames.clear()
+        p = {"vid": 100, "size": (2409, 1456), "delta": (-6, -6),
+             "before": {"1": (2382, 1607), "3": (2447, 1504)}, "at": 0.0}
+        fc = engine.frame_probe_check
+        ck("a-probe-ends-gone-moved-wait-or-timeout",
+           fc(p, None, after, 1.0) == ("gone",)
+           and fc(p, (2400, 1456), after, 1.0) == ("moved",)
+           and fc(p, (2409, 1456), p["before"], 1.0) == ("wait",)
+           and fc(p, (2409, 1456), p["before"], engine.PROBE_WAIT)
+           == ("timeout",))
+        ck("a-probe-that-matches-names-and-learns-the-frame",
+           fc(p, (2409.0, 1456.0), after, 3.0) == ("named", "default")
+           and chrome._slot_cache.get(100) == "chrome:win:3"
+           and chrome._frames == {"default": (-32, -42)}
+           and engine.json_object(engine.chrome_frames_path())
+           == {"default": [-32, -42]})
+    finally:
+        for n, f in saved.items():
+            setattr(chrome, n, f)
+        engine.STATE = _rstate
+        engine._FRAMES_FROM[0] = None
+        chrome._slot_cache.clear()
+        chrome._frames.clear()
+        shutil.rmtree("/var/tmp/" + os.path.basename(_d))
+
+
+def _t_chrome_probe_watcher(ck, _v):
+    """The daemon's step, driven: it resizes the picked window once, keeps
+    the nudge off it, and on the next pass names it."""
+    import types
+    from .watch import Watcher
+    sent = []
+    names = ("chrome_session_sizes", "chrome_session_styles")
+    saved = {n: getattr(chrome, n) for n in names}
+    _rstate = engine.STATE
+    _d = tempfile.mkdtemp(prefix="usher-prw-", dir="/var/tmp")
+    live = [_v(100, 2415, 1462)]
+    rec = {"r": {"3": (2447, 1504)}}
+    try:
+        engine.STATE = _d
+        chrome.chrome_session_sizes = lambda: rec["r"]
+        chrome.chrome_session_styles = lambda: {"3": "default"}
+        chrome._slot_cache.clear()
+        chrome._frames.clear()
+        w = types.SimpleNamespace(
+            frame_probe=None, probe_tried=set(), size_tried=set(),
+            size_prev={100: (2415, 1462)}, st={}, lock=threading.Lock(),
+            place_sock=types.SimpleNamespace(send_json=sent.append),
+            _in_transition=lambda: False, _live_views=lambda: live)
+        Watcher._probe_chrome_frame(w)
+        _g = (sent[0]["data"]["geometry"] if sent else {})
+        ck("the-daemon-resizes-the-picked-window-once",
+           len(sent) == 1 and sent[0]["data"]["id"] == 100
+           and (_g.get("width"), _g.get("height")) == (2409, 1456)
+           and w.probe_tried == {100}
+           and (100, (2415, 1462)) in w.size_tried)
+        # THE NEXT PASS: the window took the size, Chrome recorded it
+        live[0]["geometry"].update(width=2409, height=1456)
+        rec["r"] = {"3": (2441, 1498)}
+        Watcher._probe_chrome_frame(w)
+        ck("the-next-pass-names-it-and-asks-a-recheck",
+           w.frame_probe is None and w.st.get("recheck")
+           and chrome._slot_cache.get(100) == "chrome:win:3")
+        # AND NEVER AGAIN for that window
+        chrome._slot_cache.clear()
+        chrome._frames.clear()
+        Watcher._probe_chrome_frame(w)
+        ck("a-window-is-probed-once", len(sent) == 1
+           and w.frame_probe is None)
+        # WIRED, and BEFORE the nudge, which overwrites size_prev
+        _ps = inspect.getsource(Watcher._placer_step)
+        ck("the-pass-probes-before-it-nudges",
+           0 < _ps.find("_probe_chrome_frame")
+           < _ps.find("_ensure_unique_sizes"))
+    finally:
+        for n, f in saved.items():
+            setattr(chrome, n, f)
+        engine.STATE = _rstate
+        engine._FRAMES_FROM[0] = None
+        chrome._slot_cache.clear()
+        chrome._frames.clear()
+        shutil.rmtree("/var/tmp/" + os.path.basename(_d))
+
+
 def _t_size_slots(ck):
     """Within ITS OWN FAMILY a window takes the slot that remembers its
     size: the slots of one identity are interchangeable, so the size is a
@@ -21076,7 +21225,7 @@ def selftest():
                      _t_session_ready, _t_source_gone,
                      _t_own_login_wait,
                      _t_relaunch, _t_chrome, _t_chrome_sizes,
-                     _t_chrome_styles, _t_learn,
+                     _t_chrome_styles, _t_chrome_probe, _t_learn,
                      _t_geometry, _t_placement, _t_snapshots, _t_undo,
                      _t_profiles, _t_family_pairing,
                      _t_migration, _t_watcher, _t_displays, _t_focus,

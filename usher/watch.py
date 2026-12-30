@@ -660,6 +660,10 @@ class Watcher:
         # nudged from, so an app refusing a size is asked once.
         self.size_prev = {}
         self.size_tried = set()
+        # THE RESIZE-AND-WATCH in flight (_probe_chrome_frame), and every
+        # view it has resized: one probe per window, ever
+        self.frame_probe = None
+        self.probe_tried = set()
         # THE USER'S OWN PLACEMENTS since the last learn: view ids whose next
         # learned entry is PINNED. Fed by _note_user_placement from the
         # active plugins and the focused view, both tracked from events.
@@ -2334,6 +2338,9 @@ class Watcher:
         if now >= self.visible_due:
             self.visible_due = now + VISIBLE_EVERY
             self._guarded("visible", self._ensure_visible)
+            # BEFORE the nudge: it compares sizes with the last pass, which
+            # the nudge then overwrites with this one's
+            self._guarded("probe", self._probe_chrome_frame)
             self._guarded("unique", self._ensure_unique_sizes)
 
     def _ensure_unique_sizes(self):
@@ -2386,6 +2393,62 @@ class Watcher:
                     f"{int(g['width'])}x{int(g['height'])} -> {w}x{h}: "
                     f"{app_of(v)[:18]} | {engine.log_title(v)[:30]}")
             self._resized_for_source(v)
+
+    def _probe_chrome_frame(self):
+        """RESIZE AND WATCH (engine.frame_probe_start/check): an unnamed
+        Chrome window of ours whose profile's title-bar style has no frame
+        is shrunk a few pixels, once, and the one recorded window Chrome
+        then records as changed by exactly that names it and gives its
+        style's frame. One at a time; never during a display change; the
+        size nudge leaves a probed window alone."""
+        if self._in_transition():
+            self.frame_probe = None
+            return
+        views = [v for v in self._live_views() if not is_transient(v)]
+        p = self.frame_probe
+        if p:
+            v = next((x for x in views if x.get("id") == p["vid"]), None)
+            g = (v or {}).get("geometry") or {}
+            got = engine.frame_probe_check(
+                p, (g["width"], g["height"]) if v and g.get("width")
+                else None, chrome.chrome_session_sizes(), time.time())
+            if got[0] == "wait":
+                return
+            self.frame_probe = None
+            what = (f"named it, and learned the frame for title-bar style "
+                    f"`{got[1]}`" if got[0] == "named" else
+                    {"moved": "it is not at the size it was given, so "
+                              "nothing is learned",
+                     "gone": "it closed first",
+                     "timeout": f"Chrome recorded no matching resize in "
+                                f"{engine.PROBE_WAIT:.0f}s"}[got[0]])
+            _who = (f"{app_of(v)[:18]} | {engine.log_title(v)[:30]}"
+                    if v else f"view {p['vid']}")
+            logline(f"chrome: resize-and-watch {what}: {_who}")
+            if got[0] == "named":
+                with self.lock:
+                    self.st["recheck"] = True
+            return
+        p = engine.frame_probe_start(views, self.size_prev,
+                                     self.probe_tried, time.time())
+        if not p:
+            return
+        v = next(x for x in views if x.get("id") == p["vid"])
+        g = v["geometry"]
+        self.probe_tried.add(p["vid"])
+        # THE NUDGE MUST NOT ALSO RESIZE IT, or the delta is not ours
+        self.size_tried.add((p["vid"], (int(round(g["width"])),
+                                        int(round(g["height"])))))
+        self.place_sock.send_json({
+            "method": "window-rules/configure-view",
+            "data": {"id": p["vid"], "output_id": v.get("output-id"),
+                     "geometry": {"x": g["x"], "y": g["y"],
+                                  "width": p["size"][0],
+                                  "height": p["size"][1]}}})
+        self.frame_probe = p
+        logline(f"chrome: resized an unnamed window by "
+                f"{p['delta'][0]},{p['delta'][1]} to learn its profile's "
+                f"frame: {app_of(v)[:18]} | {engine.log_title(v)[:30]}")
 
     def _unnamed(self, v):
         """Can nobody say which window this is yet? Pending (no identity),

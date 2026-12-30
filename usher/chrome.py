@@ -806,6 +806,33 @@ def _style_frames(rec, styles, live):
     return out
 
 
+def probe_match(before, after, delta):
+    """The ONE recorded window whose size changed by exactly `delta`
+    between `before` and `after` ({id: (w, h)}), or None. PURE.
+
+    A MEASUREMENT, NOT A GUESS: usher resized one live window by `delta`
+    and Chrome recorded that resize (measured on dragonfly 2026-12-30: one
+    window, exactly -6,-6, 2.6s later). Two windows changed by that delta,
+    or none, is no answer."""
+    d = (int(delta[0]), int(delta[1]))
+    hits = [i for i, a in after.items() if i in before
+            and (a[0] - before[i][0], a[1] - before[i][1]) == d]
+    return hits[0] if len(hits) == 1 else None
+
+
+def learn_by_probe(vid, rec_id, live_size):
+    """Name live view `vid` as recorded window `rec_id`, and take its
+    profile's frame from the pair: the style it is in gets that frame
+    (_frames), unless its style is unknown. Returns the style."""
+    _slot_cache[vid] = chrome_slot(rec_id)
+    rec = chrome_session_sizes().get(str(rec_id))
+    style = chrome_session_styles().get(str(rec_id))
+    if rec and style is not None:
+        _frames[style] = (int(round(live_size[0])) - int(rec[0]),
+                          int(round(live_size[1])) - int(rec[1]))
+    return style
+
+
 BIND_MIN_SHARED = 3   # tabs a PARTIAL match must have in common
 
 

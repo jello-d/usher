@@ -128,10 +128,12 @@ every time you switched:
   title it happens to be wearing. A window is named by its size, which
   differs from the size Chrome records by a frame that depends on the
   profile's "use system title bar and borders" setting, so the frame is
-  worked out per setting and remembered. Starts the browser with
-  `--restore-last-session`, when the last session had Chrome windows and none
-  is running, once for each profile Chrome itself had open (its
-  `Local State`), however many.
+  worked out per setting and remembered. A window whose setting has no
+  frame yet (one window of it, never two) is shrunk a few pixels once, and
+  the one window Chrome then records as resized by exactly that is it.
+  Starts the browser with `--restore-last-session`, when the last session
+  had Chrome windows and none is running, once for each profile Chrome
+  itself had open (its `Local State`), however many.
 
   **App windows** (Chrome apps such as Gmail or Calendar, app-id
   `chrome-<id>-<profile>`) are started by their own desktop entries, after

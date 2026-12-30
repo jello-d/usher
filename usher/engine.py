@@ -2993,14 +2993,102 @@ def claim_chrome_sizes(pool):
     before = dict(chrome._frames)
     got = claim_by_size(pool)
     if chrome._frames != before:
-        blob = {k: list(v) for k, v in chrome._frames.items()
-                if isinstance(k, str)}
-        try:
-            os.makedirs(os.path.dirname(path), exist_ok=True)
-            write_json(path, json.dumps(blob, sort_keys=True))
-        except OSError as e:
-            logline(f"chrome: the frame record could not be written ({e})")
+        save_chrome_frames()
     return got
+
+
+def save_chrome_frames():
+    """Write chrome._frames (the styles with a name) to the frame record."""
+    path = chrome_frames_path()
+    blob = {k: list(v) for k, v in chrome._frames.items()
+            if isinstance(k, str)}
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        write_json(path, json.dumps(blob, sort_keys=True))
+    except OSError as e:
+        logline(f"chrome: the frame record could not be written ({e})")
+
+
+# RESIZE AND WATCH: how a window of a title-bar style with no frame is named
+# (a style never seen with two windows cannot be voted). Steps shrink BOTH
+# sides, so a coincidental resize of another window rarely matches; the
+# answer is asked of at most PROBE_WAIT seconds of session-file writes.
+PROBE_STEPS = ((-6, -6), (-12, -6), (-6, -12), (-12, -12))
+PROBE_WAIT = 20.0
+
+
+def frame_probe_pick(views, prev, tried, rec, styles, frames, held):
+    """(vid, (w, h) to resize it to, delta), or None: the window to resize
+    so that its profile's frame can be MEASURED. PURE.
+
+    Only when some recorded window, not yet held by a live view (`held`,
+    its ids), is of a style with no frame. Only OUR unnamed Chrome views
+    are offered (the caller filters), whose size has held across a pass
+    (`prev`), that can be resized (not fullscreen, sticky, minimized or
+    tiled) and have not been tried. The lowest view id first. The new size
+    clashes with no other live Chrome window and keeps NUDGE_MIN."""
+    need = any(styles.get(i) is not None and styles.get(i) not in frames
+               and i not in held for i in rec)
+    if not need:
+        return None
+    sizes = {}
+    for v in views:
+        sz = _sized(v)
+        if sz:
+            sizes[v.get("id")] = sz[1]
+    for v in sorted(views, key=lambda x: x.get("id") or 0):
+        vid = v.get("id")
+        size = sizes.get(vid)
+        if (size is None or prev.get(vid) != size or vid in tried
+                or v.get("fullscreen") or v.get("sticky")
+                or v.get("minimized") or v.get("tiled-edges")):
+            continue
+        others = [s for o, s in sizes.items() if o != vid]
+        for dw, dh in PROBE_STEPS:
+            cand = (size[0] + dw, size[1] + dh)
+            if min(cand) >= NUDGE_MIN and not size_clashes(cand, others):
+                return vid, cand, (dw, dh)
+    return None
+
+
+def frame_probe_start(views, prev, tried, now):
+    """The resize-and-watch to start now, as the probe the daemon keeps
+    ({"vid", "size", "delta", "before", "at"}), or None. Our own unnamed
+    Chrome windows only (frame_probe_pick says which)."""
+    mine = [v for v in views if is_chrome(app_of(v)) and not source_of(v)
+            and unidentified(v)]
+    if not mine:
+        return None
+    rec = dict(chrome.chrome_session_sizes())
+    held = {k[len("chrome:win:"):] for k in chrome._slot_cache.values()}
+    pick = frame_probe_pick(mine, prev, tried, rec,
+                            chrome.chrome_session_styles(),
+                            chrome._frames, held)
+    if not pick:
+        return None
+    vid, size, delta = pick
+    return {"vid": vid, "size": size, "delta": delta, "before": rec,
+            "at": now}
+
+
+def frame_probe_check(probe, live_size, rec, now):
+    """What a resize-and-watch has come to: ("named", style), ("wait",),
+    ("moved",) when the window is not at the size it was given (it refused,
+    or a human resized it), ("gone",), or ("timeout",). On "named" the
+    window is named and its style's frame learned and recorded."""
+    if live_size is None:
+        return ("gone",)
+    want = probe["size"]
+    if (int(round(live_size[0])), int(round(live_size[1]))) != tuple(want):
+        return ("moved",)
+    rid = chrome.probe_match(probe["before"], rec, probe["delta"])
+    if rid is not None:
+        style = chrome.learn_by_probe(probe["vid"], rid, live_size)
+        save_chrome_frames()
+        return ("named", style)
+    if now - probe["at"] >= PROBE_WAIT:
+        return ("timeout",)
+    return ("wait",)
 
 
 def log_title(v):
