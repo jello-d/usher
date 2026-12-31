@@ -569,7 +569,7 @@ _mode_switch() {
   # something INSIDE a venv, so the slash always follows.
   for _d in /proc/[0-9]*; do
     [ -r "$_d/cmdline" ] || continue
-    tr '\0' ' ' < "$_d/cmdline" 2>/dev/null \
+    tr '\0' ' ' 2>/dev/null < "$_d/cmdline" \
       | grep -q -- "$_lh/.local/\(bin/$PKG-mgr\|share/$PKG/venv/\)" \
       || continue
     echo "$PKG: NOTE a daemon (pid ${_d#/proc/}) is still RUNNING the copy" \

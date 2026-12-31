@@ -298,7 +298,7 @@ _fake=$!
 # records: a fixture has to let the state settle before acting on it.
 _i=0
 while [ "$_i" -lt 50 ]; do
-  case $(tr '\0' ' ' < "/proc/$_fake/cmdline" 2>/dev/null) in
+  case $(tr '\0' ' ' 2>/dev/null < "/proc/$_fake/cmdline") in
     *"$U/.local/share/usher/venv"*) break ;;
   esac
   _i=$((_i + 1))
@@ -366,7 +366,7 @@ chmod +x "$U/.local/share/usher/venv-indicator/bin/python3"
 _tray=$!
 _i=0
 while [ "$_i" -lt 50 ]; do
-  case $(tr '\0' ' ' < "/proc/$_tray/cmdline" 2>/dev/null) in
+  case $(tr '\0' ' ' 2>/dev/null < "/proc/$_tray/cmdline") in
     *"venv-indicator"*) break ;;
   esac
   _i=$((_i + 1))
