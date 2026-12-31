@@ -12717,6 +12717,19 @@ def _t_chrome(ck):
                              executable="/bin/sleep",
                              stdout=subprocess.DEVNULL,
                              stderr=subprocess.DEVNULL)
+    # Popen RETURNS BEFORE THE CHILD EXECS: until it does, its cmdline is
+    # this python's, and under load the walk missed it (seen in the jail).
+    # Wait, bounded, for the argv the walk reads.
+    _want = b"/opt/google/chrome/chrome\x0030\x00"
+    _end = time.monotonic() + 5
+    while time.monotonic() < _end:
+        try:
+            with open(f"/proc/{_fake.pid}/cmdline", "rb") as _f:
+                if _f.read() == _want:
+                    break
+        except OSError:
+            pass
+        time.sleep(0.01)
     try:
         ck("browser-pids-finds-my-own-browser",
            _fake.pid in chrome.browser_pids())
