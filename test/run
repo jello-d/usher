@@ -2,6 +2,9 @@
 # test/run - run every usher shell test (test/*.t) and report. Non-zero if any
 # fails. POSIX sh; no dependency beyond a shell, python3, and the checkout.
 set -eu
+# IN THE JAIL (test/jail, vendored from agent-tools; walls in
+# test/jail.conf): no test may reach the live session, its daemon or state.
+[ -n "${TEST_JAILED:-}" ] || exec "$(dirname -- "$0")/jail" sh "$0" "$@"
 _dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 _rc=0
 for _t in "$_dir"/*.t; do

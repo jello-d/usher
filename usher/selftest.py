@@ -92,6 +92,15 @@ _REAL_DESK_GRID = engine.desk_grid
 _REAL_FRAME_INSET = engine.frame_inset
 _REAL_DECO_SHADOW = engine.deco_shadow
 _REAL_OUTPUT_POWER = engine.output_power
+_REAL_KILL = os.kill
+
+
+def _foreign_kill(pid, sig):
+    """os.kill where pid 1 is another account's: refused, as the kernel
+    refuses a non-root caller. Every other pid gets the real call."""
+    if pid == 1:
+        raise PermissionError(1, "Operation not permitted")
+    return _REAL_KILL(pid, sig)
 
 
 @contextlib.contextmanager
@@ -12686,18 +12695,20 @@ def _t_chrome(ck):
         engine.browser_pids = lambda: [_DEAD_PID]
         ck("wind-down-drops-a-pid-that-is-already-gone",
            _ch.wind_down([]) == [])
-        # EPERM, not ESRCH: pid 1 is alive and root's. SIGTERM to it is
-        # REFUSED for a non-root caller and delivers nothing; skipped
-        # outright if this ever runs as root, where it would not be.
-        if os.getuid() != 0:
-            _said.clear()
-            engine.browser_pids = lambda: [1]
-            ck("wind-down-drops-a-pid-it-cannot-signal",
-               _ch.wind_down([]) == [])
-            ck("wind-down-says-what-it-could-not-signal",
-               any("could not signal browser 1" in m for m in _said))
+        # EPERM, not ESRCH: pid 1 is another account's (the sandbox's
+        # convention, _foreign_kill), so a signal to it is REFUSED. Never
+        # a real signal to pid 1: in a pid namespace that is the jail's
+        # init, which ignores it, and the refusal would not happen.
+        _said.clear()
+        engine.browser_pids = lambda: [1]
+        os.kill = _foreign_kill
+        ck("wind-down-drops-a-pid-it-cannot-signal",
+           _ch.wind_down([]) == [])
+        ck("wind-down-says-what-it-could-not-signal",
+           any("could not signal browser 1" in m for m in _said))
     finally:
         engine.browser_pids, engine.logline = _rbp2, _rlog
+        os.kill = _REAL_KILL
 
     # _wind_down_wait MUST NOT READ EPERM AS "EXITED", which is the overclaim
     # that made a logout report a clean browser stop it had not performed.
@@ -12709,19 +12720,20 @@ def _t_chrome(ck):
         ck("wind-down-wait-a-gone-pid-is-clean",
            "all exited cleanly"
            in _capture_out(engine._wind_down_wait, [_DEAD_PID]))
-        if os.getuid() != 0:
-            _out = _capture_out(engine._wind_down_wait, [1])
-            # THE THREE CLAIMS, PAIRWISE: it must NOT say the clean line, it
-            # must name the pid, and it must say whose problem it is. Checking
-            # only the first would pass over a message that said nothing.
-            ck("wind-down-wait-foreign-is-not-clean",
-               "all exited cleanly" not in _out)
-            ck("wind-down-wait-foreign-is-named",
-               "another user" in _out and "(1)" in _out)
-            ck("wind-down-wait-foreign-still-reports-what-went",
-               "everything this session owns exited cleanly" in _out)
+        os.kill = _foreign_kill
+        _out = _capture_out(engine._wind_down_wait, [1])
+        # THE THREE CLAIMS, PAIRWISE: it must NOT say the clean line, it
+        # must name the pid, and it must say whose problem it is. Checking
+        # only the first would pass over a message that said nothing.
+        ck("wind-down-wait-foreign-is-not-clean",
+           "all exited cleanly" not in _out)
+        ck("wind-down-wait-foreign-is-named",
+           "another user" in _out and "(1)" in _out)
+        ck("wind-down-wait-foreign-still-reports-what-went",
+           "everything this session owns exited cleanly" in _out)
     finally:
         engine.WIND_DOWN_TIMEOUT = _rwt
+        os.kill = _REAL_KILL
 
     # A PROFILE CHROME HAS NOT OPENED THIS RUN MUST CONTRIBUTE NO WINDOWS.
     # Its newest session file is still on disk, so the live id set gained
@@ -21337,6 +21349,11 @@ def selftest():
     # NOR WHICH PROFILES THIS BOX'S CHROME HAD OPEN (Local State)
     _real_lap = engine.last_active_profiles
     engine.last_active_profiles = lambda: None
+    # PID 1 IS ANOTHER ACCOUNT'S, which is what every fixture that names it
+    # means. On the host it is root's; in a pid namespace (test/jail) it is
+    # the jail's own init and ours, so the fixtures would test nothing.
+    _real_puid = engine.proc_uid
+    engine.proc_uid = lambda pid: 0 if pid == 1 else _real_puid(pid)
     # NOR WHETHER THIS BOX'S SCREENS ARE ASLEEP (wlopm): every output on
     _real_power = engine.output_power
     engine.output_power = lambda run=None: ({}, "")
@@ -21433,6 +21450,7 @@ def selftest():
         chrome.chrome_session_styles = _real_sst
         engine.last_active_profiles = _real_lap
         engine.output_power = _real_power
+        engine.proc_uid = _real_puid
         chrome._frames.clear()
         chrome._live_sizes.clear()
         chrome._size_cache["sig"] = None

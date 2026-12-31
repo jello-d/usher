@@ -7,10 +7,16 @@
 # confined to T; nothing outside it is written. POSIX sh; run one with
 # `sh test/<name>.t`, all with test/run.
 harness_init() {   # <name>
+  # IN THE JAIL (test/jail, walls in test/jail.conf), also when one test is
+  # run on its own: no test may reach the live session, daemon or state.
+  [ -n "${TEST_JAILED:-}" ] || exec "$(dirname -- "$0")/jail" sh "$0"
   TEST_NAME=$1
   HERE=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
   T=$(mktemp -d)
   trap 'rm -rf "$T"' EXIT INT TERM
+  # The checkout is bound READ-ONLY in the jail, so bytecode goes to scratch.
+  PYTHONPYCACHEPREFIX=$T/pycache
+  export PYTHONPYCACHEPREFIX
 }
 pass() { printf 'ok   %s%s\n' "$TEST_NAME" "${1:+ ($1)}"; }
 fail() { printf 'FAIL %s: %s\n' "$TEST_NAME" "$1" >&2; exit 1; }
