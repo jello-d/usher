@@ -677,6 +677,9 @@ class Watcher:
         # active plugins and the focused view, both tracked from events.
         self.user_placed = set()
         self.grabbing = set()
+        # WHEN EACH TOPLEVEL MAPPED, so a pin's log line can say how old the
+        # window was: an app tiling its own new window reads as the user.
+        self.mapped_at = {}
         self.focused = None
         # WHERE FOCUS HAS BEEN, as [(time, (connector, fx, fy))], and the
         # outputs' sizes it is measured against: frozen into FOCUS_FILE when
@@ -1653,7 +1656,37 @@ class Watcher:
             pin.discard(self.grab_vid)
         return pin
 
-    def _note_user_placement(self, v, snapped=False):
+    def _placement_cause(self, v, snapped, msg):
+        """WHY this reads as the user's placement, for the log line: the
+        two paths into _note_user_placement are not equally certain. A drag
+        is a grab the user holds; a tile event is anything that changed the
+        window's tiled edges, a key binding or THE APP ITSELF (suspected of
+        Slack's second window, 2026-12-31). So the line names the path, the
+        edges, whether it was focused, and the window's age since its map."""
+        m = msg or {}
+        vid = v.get("id")
+        if snapped:
+            parts = [f"edges {v.get('tiled-edges', '?')}"]
+            if "old-edges" in m or "new-edges" in m:
+                parts = [f"edges {m.get('old-edges', '?')}"
+                         f"->{m.get('new-edges', '?')}"]
+            parts.append("focused" if vid == self.focused else "unfocused")
+            if self._user_grab():
+                parts.append("during a grab")
+            how = "tile event, " + ", ".join(parts)
+        else:
+            how = "+".join(sorted({n for n, _o in self.grabbing
+                                   if n in USER_PLACE_PLUGINS})) + " drag"
+        at = self.mapped_at.get(vid)
+        if at is not None:
+            how += f", {time.time() - at:.1f}s after it mapped"
+        g = v.get("geometry") or {}
+        if all(k in g for k in ("x", "y", "width", "height")):
+            how += (f", {int(g['width'])}x{int(g['height'])}"
+                    f"+{int(g['x'])}+{int(g['y'])}")
+        return how
+
+    def _note_user_placement(self, v, snapped=False, msg=None):
         """The user moved, resized or snapped this window: PIN it at the
         next learn, and stop every placement of ours that could still act
         on it (a read-back retry, a late look, a queued placement), or usher
@@ -1675,8 +1708,11 @@ class Watcher:
             self.watched.pop(vid, None)
             self.pending.pop(vid, None)
             self.placed.add(vid)
-        if first:
-            logline(f"you placed it, pinning at the next capture: "
+        # EVERY TILE EVENT IS SAID, not only the first: they are rare, and
+        # one the app made itself is exactly what this line must expose.
+        if first or snapped:
+            logline(f"you placed it ({self._placement_cause(v, snapped, msg)})"
+                    f", pinning at the next capture: "
                     f"{app_of(v)[:18]} | {engine.log_title(v)[:30]}")
 
     def _renamed_from_seed(self, v):
@@ -4484,7 +4520,8 @@ class Watcher:
                  and self._user_grab()
                  and v["id"] == self.grab_vid)
                 or ev == "view-tiled"):
-            self._note_user_placement(v, snapped=(ev == "view-tiled"))
+            self._note_user_placement(v, snapped=(ev == "view-tiled"),
+                                      msg=msg)
         if ev in OUTPUT_EVENTS:
             # THE COMPOSITOR IS THE FIRST TO KNOW, and it is the only signal
             # that arrives before the windows move. hwdp's hook follows with
@@ -4502,6 +4539,7 @@ class Watcher:
         if (ev == "view-mapped" and v.get("id") is not None
                 and v.get("role", "toplevel") == "toplevel"):
             self.deadline[v["id"]] = time.time() + PLACE_GRACE  # start grace
+            self.mapped_at[v["id"]] = time.time()
             if self._placing_now():
                 self.late_ok.add(v["id"])   # see Watcher.late_ok
             with self.lock:
@@ -4530,6 +4568,7 @@ class Watcher:
                     self.slot_held.pop(_k, None)
                 self.learned.pop(v["id"], None)
                 self.user_placed.discard(v["id"])
+                self.mapped_at.pop(v["id"], None)
                 self.seeded_as.pop(v["id"], None)
                 self.seed_blind.discard(v["id"])
                 self.left_keys.pop(v["id"], None)

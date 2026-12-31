@@ -13818,6 +13818,41 @@ def _t_pins(ck):
         w._on_event({"event": "view-tiled", "view": {"id": 4}})
         ck("pin-a-snap-is-the-user-unless-we-just-placed-it",
            4 in w.user_placed and 6 not in w.user_placed)
+        # THE LINE NAMES ITS PATH: a drag and a tile event are not equally
+        # the user's, and a pin from an app tiling its own new window must
+        # be told apart in the log (Slack's second window, 2026-12-31).
+        _said = []
+        _wm.logline = _said.append
+        wl = Watcher(launch=False)
+        _sv = {"id": 40, "app-id": "s", "title": "t", "tiled-edges": 15,
+               "role": "toplevel",
+               "geometry": {"x": 72, "y": 482, "width": 1158,
+                            "height": 1093}}
+        wl._on_event({"event": "view-mapped", "view": _sv})
+        wl._on_event({"event": "view-tiled", "view": _sv})
+        wl._on_event({"event": "view-tiled", "view": _sv,
+                      "old-edges": 15, "new-edges": 0})
+        wl._on_event({"event": "view-focused", "view": _sv})
+        wl._on_event({"event": "view-tiled", "view": _sv})
+        wl._on_event({"event": "view-focused", "view": {"id": 41}})
+        wl._on_event({"event": "plugin-activation-state-changed",
+                      "plugin": "move", "state": True})
+        wl._on_event({"event": "view-geometry-changed",
+                      "view": {"id": 41, "app-id": "k"}})
+        wl._on_event({"event": "view-geometry-changed",
+                      "view": {"id": 41, "app-id": "k"}})
+        _pl = [m for m in _said if m.startswith("you placed it")]
+        ck(f"pin-the-line-names-a-tile-event ({len(_pl)} lines)",
+           len(_pl) == 4
+           and "(tile event, edges 15, unfocused, " in _pl[0]
+           and "s after it mapped, 1158x1093+72+482)" in _pl[0])
+        ck("pin-the-line-prefers-the-events-own-edges",
+           "(tile event, edges 15->0, unfocused" in _pl[1])
+        ck("pin-the-line-says-a-focused-window-was-focused",
+           "(tile event, edges 15, focused, " in _pl[2])
+        ck("pin-the-line-names-a-drag-once",
+           _pl[3].startswith("you placed it (move drag)"))
+        _wm.logline = lambda *a: None
         # THE GRAB CLEARS FOCUS, and the whole drag arrives with nothing
         # focused: the measured sequence on dragonfly 2026-11-15, which the
         # first detector (comparing against the focus NOW) never matched.
