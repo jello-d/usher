@@ -2982,7 +2982,8 @@ def claim_chrome_sizes(pool):
     in an earlier session: without the record, a profile that is down to
     one window would lose its name at every restart. A frame is written
     only when a vote changes it, and a stored one only fills a style this
-    process has not voted on."""
+    process has not voted on. A frame that CHANGES is said: a wrong one
+    names windows wrongly, and once went a day unnoticed."""
     path = chrome_frames_path()
     if _FRAMES_FROM[0] != path:
         for k, v in (json_object(path) or {}).items():
@@ -2993,6 +2994,11 @@ def claim_chrome_sizes(pool):
     before = dict(chrome._frames)
     got = claim_by_size(pool)
     if chrome._frames != before:
+        for k in sorted(k for k in chrome._frames if isinstance(k, str)):
+            if k in before and before[k] != chrome._frames[k]:
+                logline(f"chrome: the frame for title-bar style `{k}` "
+                        f"changed by vote, {list(before[k])} -> "
+                        f"{list(chrome._frames[k])}")
         save_chrome_frames()
     return got
 
@@ -3022,20 +3028,32 @@ def frame_probe_pick(views, prev, tried, rec, styles, frames, held):
     so that its profile's frame can be MEASURED. PURE.
 
     Only when some recorded window, not yet held by a live view (`held`,
-    its ids), is of a style with no frame. Only OUR unnamed Chrome views
+    its ids), is of a style whose frame is missing OR EXPLAINS NO LIVE
+    WINDOW: no unnamed view is that record's size plus its style's frame.
+    A wrong frame is the second case, and nothing else would ever measure
+    it again (a profile's one window stayed unnamed a day under one,
+    dragonfly 2026-12-30). Only OUR unnamed Chrome views
     are offered (the caller filters), whose size has held across a pass
     (`prev`), that can be resized (not fullscreen, sticky, minimized or
     tiled) and have not been tried. The lowest view id first. The new size
     clashes with no other live Chrome window and keeps NUDGE_MIN."""
-    need = any(styles.get(i) is not None and styles.get(i) not in frames
-               and i not in held for i in rec)
-    if not need:
-        return None
     sizes = {}
     for v in views:
         sz = _sized(v)
         if sz:
             sizes[v.get("id")] = sz[1]
+
+    def unexplained(i):
+        style = styles.get(i)
+        if style is None or i in held:
+            return False
+        f = frames.get(style)
+        if not f:
+            return True
+        want = (rec[i][0] + f[0], rec[i][1] + f[1])
+        return not any(chrome._fits(s, want) for s in sizes.values())
+    if not any(unexplained(i) for i in rec):
+        return None
     for v in sorted(views, key=lambda x: x.get("id") or 0):
         vid = v.get("id")
         size = sizes.get(vid)

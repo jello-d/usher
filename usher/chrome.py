@@ -721,11 +721,23 @@ def chrome_frame(live, recorded):
     since
     a theme or scale can move it: every live size against every recorded
     one, and the true difference is the only one most pairs agree on. Two
-    votes at least, and a clear winner, or the answer is no answer."""
+    votes at least, and a clear winner, or the answer is no answer.
+
+    EACH DISTINCT SIZE VOTES ONCE, on both sides. Two windows of one size
+    are one piece of evidence counted twice: two twin Default windows
+    against Profile 1's ONE recorded window agreed on a frame of (99, 96),
+    which replaced the measured -32,-42 and named a Default window as
+    Profile 1's, whose slot then learned the wrong window's place
+    (dragonfly 2026-12-30). With sizes counted once, two votes mean two
+    different live windows matching two different recorded ones, so a
+    style with one recorded window is never voted (resize and watch
+    measures it instead)."""
     votes = {}
+    live = {(int(round(w)), int(round(h))) for w, h in live}
+    recorded = {(int(w), int(h)) for w, h in recorded}
     for lw, lh in live:
         for rw, rh in recorded:
-            d = (int(round(lw)) - int(rw), int(round(lh)) - int(rh))
+            d = (lw - rw, lh - rh)
             votes[d] = votes.get(d, 0) + 1
     ranked = sorted(votes.items(), key=lambda kv: -kv[1])
     if not ranked or ranked[0][1] < 2:

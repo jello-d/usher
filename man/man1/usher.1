@@ -728,9 +728,10 @@ boundary by the TABS it came back with, joining the previous session file to
 the new one. A window Chrome has not recorded (an incognito or guest window
 never is) has no identity here and is not remembered at all. A window is
 named by its size, less a frame that depends on the profile's title bar
-setting, so the frame is worked out per setting and remembered; a window
-whose setting has no frame yet is shrunk a few pixels once, and the one
-window Chrome records as resized by exactly that is it. Starts the
+setting, so the frame is worked out per setting (windows of one size
+counting once) and remembered; a window whose setting has no frame yet, or
+a frame that fits none of its windows, is shrunk a few pixels once, and the
+one window Chrome records as resized by exactly that is it. Starts the
 browser with
 .BR --restore-last-session ,
 when the last session had Chrome windows and none is running, once for each

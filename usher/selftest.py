@@ -4603,15 +4603,28 @@ def _t_chrome_probe(ck):
     ck("a-style-with-no-frame-asks-for-a-probe",
        pick(vs, prev, set(), rec, sty, {"system": (44, 71)}, set())
        == (100, (2409, 1456), (-6, -6)))
+    # "1" is HELD below (a named window holds its record), and "3" is
+    # explained by view 100 under -32,-42.
     ck("every-style-framed-asks-nothing",
        pick(vs, prev, set(), rec, sty,
-            {"system": (44, 71), "default": (-32, -42)}, set()) is None)
+            {"system": (44, 71), "default": (-32, -42)}, {"1"}) is None)
     ck("a-held-recorded-window-asks-nothing",
-       pick(vs, prev, set(), rec, sty, {"system": (44, 71)}, {"3"})
+       pick(vs, prev, set(), rec, sty, {"system": (44, 71)}, {"1", "3"})
        is None)
     ck("an-unknown-style-asks-nothing",
        pick(vs, prev, set(), rec, {"1": "system"}, {"system": (44, 71)},
-            set()) is None)
+            {"1"}) is None)
+    # A WRONG FRAME explains no live window, so it is measured again
+    # (dragonfly 2026-12-30: (99, 96) for a style whose frame is -32,-42)
+    ck("a-frame-that-explains-no-live-window-asks-for-a-probe",
+       pick(vs, prev, set(), rec, sty,
+            {"system": (44, 71), "default": (99, 96)}, {"1"})
+       == (100, (2409, 1456), (-6, -6)))
+    ck("an-unheld-framed-record-no-live-window-explains-asks-too",
+       pick(vs, prev, set(), rec, sty,
+            {"system": (44, 71), "default": (-32, -42)}, set())
+       is not None)
+    _t_chrome_vote(ck)
     ck("a-size-that-has-not-held-or-was-tried-is-not-probed",
        pick(vs, {100: (1, 1), 101: (2000, 1300)}, set(), rec, sty, {},
             set())[0] == 101
@@ -4624,6 +4637,44 @@ def _t_chrome_probe(ck):
        == (100, (2403, 1456), (-12, -6)))
     _t_chrome_probe_check(ck)
     _t_chrome_probe_watcher(ck, _v)
+
+
+def _t_chrome_vote(ck):
+    """The frame vote counts each distinct size once, and a frame that a
+    vote changes is said."""
+    cf = chrome.chrome_frame
+    # THE INCIDENT: twin Default windows against Profile 1's one record
+    ck("twin-windows-are-one-vote",
+       cf([(2534, 1588), (2534, 1588), (2403, 1450)], [(2435, 1492)])
+       is None)
+    ck("twin-records-are-one-vote",
+       cf([(2534, 1588)], [(2435, 1492), (2435, 1492)]) is None)
+    ck("two-different-windows-still-vote",
+       cf([(2426, 1678), (2546, 1588)], [(2382, 1607), (2502, 1517)])
+       == (44, 71))
+    lines = []
+    _rlog, _rcbs = engine.logline, engine.claim_by_size
+    _saved = dict(chrome._frames)
+    _rfrom = engine._FRAMES_FROM[0]
+    try:
+        engine.logline = lines.append
+        engine._FRAMES_FROM[0] = engine.chrome_frames_path()
+        chrome._frames.clear()
+        chrome._frames.update({"default": (-32, -42), "system": (44, 71)})
+        engine.claim_by_size = lambda pool: (
+            chrome._frames.update({"default": (99, 96), "new": (1, 2)})
+            or [])
+        engine.claim_chrome_sizes([])
+        ck("a-changed-frame-is-said",
+           any("`default` changed by vote, [-32, -42] -> [99, 96]" in m
+               for m in lines))
+        ck("only-a-changed-frame-is-said",
+           len([m for m in lines if "changed by vote" in m]) == 1)
+    finally:
+        engine.logline, engine.claim_by_size = _rlog, _rcbs
+        chrome._frames.clear()
+        chrome._frames.update(_saved)
+        engine._FRAMES_FROM[0] = _rfrom
 
 
 def _t_chrome_probe_check(ck):
@@ -12750,12 +12801,23 @@ def _t_chrome(ck):
         _mine = chrome.browser_started()
         ck("browser-started-reads-the-process",
            _mine is not None and _mine <= time.time())
-        # THE EARLIEST OF SEVERAL. pid 1 began at boot, so including it must
-        # move the answer BACK, which is the conservative direction given the
-        # answer is used to discard files.
-        chrome.browser_pids = lambda: [os.getpid(), 1]
-        ck("browser-started-takes-the-earliest",
-           chrome.browser_started() < _mine)
+        # THE EARLIEST OF SEVERAL: an older process must move the answer
+        # BACK, the conservative direction given the answer is used to
+        # discard files. Two children started apart, and not pid 1, which
+        # in a pid namespace (test/jail) began a moment before this one.
+        _old = subprocess.Popen(["sleep", "30"])
+        time.sleep(0.05)
+        _new = subprocess.Popen(["sleep", "30"])
+        try:
+            chrome.browser_pids = lambda: [_new.pid]
+            _late = chrome.browser_started()
+            chrome.browser_pids = lambda: [_new.pid, _old.pid]
+            ck("browser-started-takes-the-earliest",
+               _late is not None and chrome.browser_started() < _late)
+        finally:
+            for _c in (_old, _new):
+                _c.kill()
+                _c.wait()
 
         _fresh = os.path.join(_sdir, "Session_fresh")
         _stale = os.path.join(_sdir, "Session_stale")
