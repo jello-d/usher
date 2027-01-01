@@ -13,6 +13,9 @@
 #   ./setup.sh check         core + deps present; [OK]/[FAIL] markers; drift rc
 #   ./setup.sh paths         every root this package owns, KIND<tab>PATH
 #   ./setup.sh deps          the system deps (share/deps), one per line
+#   ./setup.sh deps install [runtime|test|optional...]
+#                            install the missing ones (default runtime) with
+#                            sudo apt-get; `install` offers it first
 #   ./setup.sh test          run the in-repo suite (test/run)
 #   ./setup.sh version       the packaged version
 #   ./setup.sh <install|uninstall|check|paths> --system
@@ -161,7 +164,7 @@ DEPS_LIST=${USHER_DEPS_LIST:-$_root/share/deps}
 # probed), folded into this check's exit. Reports, never installs: the
 # integrator installs (drydock contract 53).
 _check_deps() {
-  deps_report "$DEPS_LIST" "  " || RC=1
+  deps_report "$DEPS_LIST" "  " "$0" || RC=1
 }
 
 _rmln() { [ "$(readlink "$2" 2>/dev/null)" = "$1" ] && rm -f "$2" || :; }
@@ -617,6 +620,10 @@ do_install() {
   # to provide. Pinned here so the files are born open; _close_payload is then
   # the backstop rather than the mechanism.
   [ "$_MODE" = user ] || umask 022
+  # DEPS BEFORE ANYTHING IS PLACED: on a terminal the missing ones are
+  # installed (sudo and apt ask); off one the command is named and this
+  # fails; under an integrator (DEPS_INTEGRATOR) a miss only warns.
+  deps_ensure "$DEPS_LIST" "$0" || return 1
   _payload_stage || return 1
   [ -n "${USHER_SKIP_BUILD:-}" ] || build_venv
   # CLOSED AGAIN, because the venv does not exist until build_venv has run: it
@@ -1076,7 +1083,22 @@ do_paths() {
 }
 
 _U="usage: setup.sh [install|uninstall|check|paths [--system]|indicator [V]\
-|all|hooks|test|version|deps]"
+|all|hooks|test|version|deps [install [runtime|test|optional...]]]"
+# _deps_verb deps [install [scope...]]: the list, or installing from it
+# (deps_install: what is missing, that root is needed, then sudo apt-get).
+# Any other argument is refused with 1, not the usage 2: a provisioner reads
+# 2 from `deps` as "not adopted" (shared-notes _install-placement.md).
+_deps_verb() {
+  [ "$#" -gt 1 ] || { deps_lines < "$DEPS_LIST"; return; }
+  [ "$2" = install ] || {
+    echo "setup.sh: deps takes only 'install' ('$2'): one list" >&2; exit 1; }
+  shift 2
+  for _ds; do
+    case $_ds in runtime|test|optional) ;;
+    *) echo "setup.sh: deps install: no scope '$_ds'" >&2; exit 1 ;; esac
+  done
+  deps_install "$DEPS_LIST" "$@"
+}
 # --- ARGUMENTS PAST THE VERB ARE REFUSED, NEVER IGNORED ----------------------
 # THE VERB DISPATCH HAS ALWAYS REFUSED AN UNKNOWN VERB; what it could not see
 # was an unknown argument AFTER a known one, and that is the hole `--system`
@@ -1108,12 +1130,7 @@ _badarg() {   # <verb> <offending argument>
 # anywhere else would install somewhere the caller did not ask for.
 case "${1:-install}" in
   indicator) ;;
-  # ONE LIST, NO OPTION, and exit 1, not the usage 2: a provisioner reads 2
-  # from `deps` as "not adopted" (shared-notes _install-placement.md).
-  deps)
-    [ "$#" -le 1 ] || {
-      echo "setup.sh: deps takes no option ('$2'): there is one list" >&2
-      exit 1; } ;;
+  deps) ;;   # its own arguments: _deps_verb
   install|uninstall|check|paths)
     if [ "${2:-}" = --system ]; then
       [ "$#" -le 2 ] || _badarg "$1" "$3"
@@ -1131,7 +1148,7 @@ case "${1:-install}" in
   uninstall) do_uninstall ;;
   check)     do_check; exit "$RC" ;;
   paths)     do_paths ;;
-  deps)      deps_lines < "$DEPS_LIST" ;;
+  deps)      _deps_verb "$@" ;;
   test)      exec sh "$_root/test/run" ;;
   version)   echo "$PKG $VERSION" ;;
   -h|--help|help) echo "$_U" ;;

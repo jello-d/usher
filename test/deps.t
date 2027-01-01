@@ -5,6 +5,7 @@
 # as a broken package, so the usage exit is pinned here too; so is `need`,
 # the harness skip that names the package from the list.
 set -eu
+# shellcheck source=SCRIPTDIR/harness_lib
 . "$(dirname "$0")/harness_lib"
 harness_init deps
 S=$HERE/setup.sh
@@ -36,6 +37,8 @@ printf 'runtime cmd no-such-n - # built elsewhere\n' >> "$L"
 _o=$(chk check) || :
 case $_o in *"[FAIL] missing runtime dep: cmd no-such-r (install pkg-r)"*) ;;
   *) fail "a missing runtime dep was not a FAIL naming pkg-r: $_o" ;; esac
+case $_o in *"run: $S deps install"*) ;;
+  *) fail "check's FAIL did not name the remedy: $_o" ;; esac
 case $_o in *"[WARN] missing test dep: cmd no-such-t (install pkg-t)"*) ;;
   *) fail "a missing test dep was not a WARN naming pkg-t: $_o" ;; esac
 case $_o in *"missing runtime dep: cmd no-such-n (not an apt package"*) ;;
@@ -73,4 +76,53 @@ _o=$(USHER_DEPS_LIST=$L; export USHER_DEPS_LIST
 case $_rc:$_o in 1:*"does not declare it"*) ;;
   *) fail "need accepted an undeclared dep (rc $_rc): $_o" ;; esac
 
-pass "deps lists $_n, no option, usage exit 2, check (both modes), need"
+# --- deps install, and install's deps hook (deps_install, deps_ensure) ------
+# One runtime dep, a file the stub apt-get creates. The stubs name their log
+# by LITERAL path, and the stub sudo resets the environment as the real one
+# does, so nothing reaches apt through an inherited variable.
+mkdir -p "$T/dstub"
+DLOG=$T/dlog DHAVE=$T/dhave
+printf '%s\n' '#!/bin/sh' "echo \"apt-get \$*\" >> '$DLOG'" 'shift' \
+  "for p; do : > '$DHAVE'-\"\${p#pkg-}\"; done" > "$T/dstub/apt-get"
+# shellcheck disable=SC2016  # the stub's own $PATH and $HOME, at its run
+printf '%s\n' '#!/bin/sh' "echo \"sudo \$*\" >> '$DLOG'" \
+  'exec env -i PATH="$PATH" HOME="$HOME" "$@"' > "$T/dstub/sudo"
+chmod +x "$T/dstub/apt-get" "$T/dstub/sudo"
+printf 'runtime file %s-a pkg-a\n' "$DHAVE" > "$T/dlist"
+# install's sandbox is setup.t's: scratch PREFIX and HOME, a stub venv.
+mkdir -p "$T/venv/bin"
+for _a in usher usher-mgr; do
+  printf '#!/bin/sh\n' > "$T/venv/bin/$_a"; chmod +x "$T/venv/bin/$_a"
+done
+di() {   # setup.sh with the stubs first on PATH and the list a seam
+  env PATH="$T/dstub:$PATH" USHER_DEPS_LIST="$T/dlist" HOME="$T/home" \
+    PREFIX="$T" XDG_BIN_HOME="$T/bin" XDG_DATA_HOME="$T/share" \
+    XDG_CONFIG_HOME="$T/config" USHER_VENV="$T/venv" USHER_SKIP_BUILD=1 \
+    NO_COLOR=1 sh "$S" "$@" </dev/null
+}
+_rc=0; di deps install bogus >/dev/null 2>&1 || _rc=$?
+[ "$_rc" = 1 ] || fail "deps install took a bad scope (exit $_rc)"
+[ ! -e "$DLOG" ] || fail "deps install ran apt for a bad scope"
+rm -f "$DLOG" "$DHAVE-a"
+di deps install > "$T/di.out" 2>&1 \
+  || fail "deps install failed: $(cat "$T/di.out")"
+[ -e "$DHAVE-a" ] || fail "deps install did not install the missing dep"
+grep -qx 'sudo apt-get install pkg-a' "$DLOG" \
+  || fail "deps install was not one sudo apt-get: $(cat "$DLOG")"
+grep -q 'needs root' "$T/di.out" \
+  || fail "deps install did not say root is needed: $(cat "$T/di.out")"
+rm -f "$DLOG" "$DHAVE-a"
+_rc=0; _o=$(di install 2>&1) || _rc=$?
+[ "$_rc" != 0 ] || fail "an install off a terminal with a dep missing passed"
+case $_o in *'deps install (it needs root'*) ;;
+  *) fail "the failed install did not name the command: $_o" ;; esac
+[ ! -e "$DLOG" ] || fail "an install off a terminal ran apt"
+[ ! -e "$T/share/usher" ] || fail "a failed deps hook still placed the payload"
+_o=$(DEPS_INTEGRATOR=drydock di install 2>&1) \
+  || fail "under an integrator, a missing dep failed the install: $_o"
+case $_o in *'WARNING: missing runtime dep'*) ;;
+  *) fail "under an integrator, the miss was not named: $_o" ;; esac
+[ -d "$T/share/usher" ] || fail "under an integrator, nothing was installed"
+
+_w="deps lists $_n, usage exit 2, check (both modes, remedy), need,"
+pass "$_w deps install, the install hook"
