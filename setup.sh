@@ -12,6 +12,7 @@
 #   ./setup.sh uninstall     remove the core links (the venv is left in place)
 #   ./setup.sh check         core + deps present; [OK]/[FAIL] markers; drift rc
 #   ./setup.sh paths         every root this package owns, KIND<tab>PATH
+#   ./setup.sh deps          the system deps (share/deps), one per line
 #   ./setup.sh test          run the in-repo suite (test/run)
 #   ./setup.sh version       the packaged version
 #   ./setup.sh <install|uninstall|check|paths> --system
@@ -147,6 +148,45 @@ else _G=; _R=; _Y=; _O=; fi
 ok()   { printf '  %s[OK]%s   %s\n' "$_G" "$_O" "$*"; }
 bad()  { printf '  %s[FAIL]%s %s\n' "$_R" "$_O" "$*"; RC=1; }
 warn() { printf '  %s[WARN]%s %s\n' "$_Y" "$_O" "$*"; }
+
+# --- deps: share/deps, probed through lib/deps_lib ---------------------------
+# lib/deps_lib is the shared-notes canonical, vendored: the grammar and the
+# probes, never a second parser. share/deps is the only copy of the names
+# (shared-notes _install-placement.md, "setup.sh deps"). USHER_DEPS_LIST is a
+# TEST seam: test/deps.t feeds a list it can make fail.
+. "$_root/lib/deps_lib"
+DEPS_LIST=${USHER_DEPS_LIST:-$_root/share/deps}
+# _check_deps: a missing runtime dep FAILs naming its package, a missing test
+# dep WARNs, optional ones are counted and never probed. Reports, never
+# installs: the integrator installs (drydock contract 53).
+_check_deps() {
+  if ! _cd_l=$(deps_lines < "$DEPS_LIST"); then
+    bad "share/deps is malformed (above): nothing probed"
+    return 0
+  fi
+  _cd_ok=0 _cd_opt=0 _cd_bad=
+  while read -r _cd_st _cd_s _cd_k _cd_a _cd_p; do
+    case $_cd_st:$_cd_s in
+    :*) ;;
+    optional:*) _cd_opt=$((_cd_opt + 1)) ;;
+    ok:*) _cd_ok=$((_cd_ok + 1)) ;;
+    tool:runtime) _cd_bad=1
+      bad "cannot probe $_cd_k $_cd_a: its tool is missing" \
+        "(install $(deps_tool_pkg "$_cd_k"))" ;;
+    tool:test)
+      warn "cannot probe test dep $_cd_k $_cd_a: its tool is missing" \
+        "(install $(deps_tool_pkg "$_cd_k"))" ;;
+    missing:runtime) _cd_bad=1
+      bad "missing runtime dep: $(deps_want "$_cd_k" "$_cd_a" "$_cd_p")" ;;
+    missing:test)
+      warn "missing test dep: $(deps_want "$_cd_k" "$_cd_a" "$_cd_p")" ;;
+    esac
+  done <<EOF
+$(printf '%s\n' "$_cd_l" | deps_scan)
+EOF
+  [ -n "$_cd_bad" ] || ok "$_cd_ok runtime and test deps present;" \
+    "$_cd_opt optional not probed"
+}
 
 _rmln() { [ "$(readlink "$2" 2>/dev/null)" = "$1" ] && rm -f "$2" || :; }
 
@@ -938,6 +978,7 @@ _check_system() {
 
 do_check() {
   echo "== $PKG (window placement) =="
+  _check_deps
   if [ "$_MODE" = system ]; then
     _check_system
     return 0
@@ -1059,7 +1100,7 @@ do_paths() {
 }
 
 _U="usage: setup.sh [install|uninstall|check|paths [--system]|indicator [V]\
-|all|hooks|test|version]"
+|all|hooks|test|version|deps]"
 # --- ARGUMENTS PAST THE VERB ARE REFUSED, NEVER IGNORED ----------------------
 # THE VERB DISPATCH HAS ALWAYS REFUSED AN UNKNOWN VERB; what it could not see
 # was an unknown argument AFTER a known one, and that is the hole `--system`
@@ -1091,6 +1132,12 @@ _badarg() {   # <verb> <offending argument>
 # anywhere else would install somewhere the caller did not ask for.
 case "${1:-install}" in
   indicator) ;;
+  # ONE LIST, NO OPTION, and exit 1, not the usage 2: a provisioner reads 2
+  # from `deps` as "not adopted" (shared-notes _install-placement.md).
+  deps)
+    [ "$#" -le 1 ] || {
+      echo "setup.sh: deps takes no option ('$2'): there is one list" >&2
+      exit 1; } ;;
   install|uninstall|check|paths)
     if [ "${2:-}" = --system ]; then
       [ "$#" -le 2 ] || _badarg "$1" "$3"
@@ -1108,6 +1155,7 @@ case "${1:-install}" in
   uninstall) do_uninstall ;;
   check)     do_check; exit "$RC" ;;
   paths)     do_paths ;;
+  deps)      deps_lines < "$DEPS_LIST" ;;
   test)      exec sh "$_root/test/run" ;;
   version)   echo "$PKG $VERSION" ;;
   -h|--help|help) echo "$_U" ;;

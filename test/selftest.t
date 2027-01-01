@@ -19,7 +19,7 @@
 . "$(dirname "$0")/harness_lib"
 harness_init selftest
 
-command -v python3 >/dev/null 2>&1 || { pass "skipped (no python3)"; exit 0; }
+need cmd python3
 PYTHONPATH="$HERE" python3 -m usher selftest >/dev/null 2>&1 \
   || fail "usher selftest failed under the system python3"
 

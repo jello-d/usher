@@ -244,8 +244,15 @@ socket via `pywayfire`), so `setup.sh` builds a venv:
 ./setup.sh hooks        # link the hwdp display-change hook
 ./setup.sh check        # audit the install
 ./setup.sh paths        # every root this package owns, KIND<tab>PATH
+./setup.sh deps         # the system deps, one per line (share/deps)
 ./setup.sh test         # run the in-repo suite
 ```
+
+`share/deps` is the one list of what usher needs from the system (python3
+and its venv module, systemd's `loginctl`, `systemd-run` and `busctl`;
+optionally wayfire, `wlopm`, hwdp and mux; bubblewrap, dash and git for the
+tests). `check` probes it and names the package for anything missing; it
+never installs. The Python packages go into usher's own venv.
 
 `install` links the hwdp hook by itself when hwdp's hook directory already
 exists, so a box with hwdp needs no extra step and one without is untouched.

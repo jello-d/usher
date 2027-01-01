@@ -20,7 +20,7 @@
 . "$(dirname "$0")/harness_lib"
 harness_init providers
 
-command -v python3 >/dev/null 2>&1 || { pass "skipped (no python3)"; exit 0; }
+need cmd python3
 
 # A FLOOR, because every selector in this suite is a glob and a glob matching
 # nothing reports success while checking nothing. One provider ships today.

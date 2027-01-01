@@ -23,3 +23,17 @@ harness_init() {   # <name>
 }
 pass() { printf 'ok   %s%s\n' "$TEST_NAME" "${1:+ ($1)}"; }
 fail() { printf 'FAIL %s: %s\n' "$TEST_NAME" "$1" >&2; exit 1; }
+skip() { printf 'SKIP %s: %s\n' "$TEST_NAME" "$1"; exit 0; }
+
+# need <kind> <arg>: go on when share/deps' dep is present, else SKIP naming
+# its package FROM THE LIST (never a second copy of the names). A dep the
+# list does not declare is a test bug: FAIL. USHER_DEPS_LIST is test/deps.t's
+# seam, as in setup.sh.
+need() {
+  . "$HERE/lib/deps_lib"
+  deps_probe "$1" "$2" && return 0
+  _nd_p=$(deps_lines < "${USHER_DEPS_LIST:-$HERE/share/deps}" \
+    | awk -v k="$1" -v a="$2" '$2 == k && $3 == a { print $4; exit }')
+  [ -n "$_nd_p" ] || fail "need $1 $2: share/deps does not declare it"
+  skip "needs $(deps_want "$1" "$2" "$_nd_p")"
+}
