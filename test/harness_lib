@@ -12,8 +12,11 @@ harness_init() {   # <name>
   [ -n "${TEST_JAILED:-}" ] || exec "$(dirname -- "$0")/jail" sh "$0"
   TEST_NAME=$1
   HERE=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
-  T=$(mktemp -d)
-  trap 'rm -rf "$T"' EXIT INT TERM
+  # T and its removal come from scratch_lib (vendored from agent-tools):
+  # the path is checked and baked into the trap. More cleanup goes through
+  # scratch_on_exit, never a second trap (it would replace this one).
+  . "$HERE/test/scratch_lib"
+  scratch_init "usher-$TEST_NAME" || fail "no usable scratch dir"
   # The checkout is bound READ-ONLY in the jail, so bytecode goes to scratch.
   PYTHONPYCACHEPREFIX=$T/pycache
   export PYTHONPYCACHEPREFIX
