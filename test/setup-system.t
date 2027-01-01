@@ -447,6 +447,17 @@ for _w in 'commands link into the payload' 'man links name the payload' \
     'interpreter path is /opt/usher/venv' 'no user-mode copy for tester'; do
   grep -q "$_w" "$T/out" || fail "check --system lacks [$_w]: $(cat "$T/out")"
 done
+# A MISSING RUNTIME DEP IS DRIFT ON ITS OWN: the same clean install, one dep
+# short, must exit non-zero (deps.t cannot see the exit, since check fails
+# for other reasons wherever it runs).
+printf 'runtime cmd no-such-dep pkg-x\n' >"$T/deps"
+_rc=0
+env HOME="$H" PATH="$T/stub:$PATH" SUDO_USER=tester DESTDIR="$D" \
+  USHER_SKIP_BUILD=1 NO_COLOR=1 USHER_DEPS_LIST="$T/deps" \
+  sh "$HERE/setup.sh" check --system >"$T/out" 2>&1 || _rc=$?
+{ [ "$_rc" != 0 ] && grep -q 'missing runtime dep: cmd no-such-dep' \
+  "$T/out"; } || fail "a missing runtime dep left check --system at exit" \
+  "$_rc: $(cat "$T/out")"
 
 # AN OPEN FILE IS A FAIL, named.
 chmod g+w "$D/opt/usher/share/hooks/hwdp-changed"

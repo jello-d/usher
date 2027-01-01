@@ -43,9 +43,8 @@ case $_o in *"missing runtime dep: cmd no-such-n (not an apt package"*) ;;
 case $_o in *no-such-o*) fail "an optional dep was probed: $_o" ;; esac
 case $_o in *"runtime and test deps present"*)
   fail "a failing deps check also claimed OK: $_o" ;; esac
-# A MISSING RUNTIME DEP IS DRIFT: the exit says so, in system mode too.
-_rc=0; chk check --system >/dev/null || _rc=$?
-[ "$_rc" != 0 ] || fail "check --system exited 0 with a runtime dep missing"
+# SYSTEM MODE PROBES THEM TOO. Its exit is pinned in setup-system.t, the
+# one place check otherwise passes.
 case $(chk check --system || :) in
   *"[FAIL] missing runtime dep: cmd no-such-r"*) ;;
   *) fail "check --system did not probe the deps" ;; esac
@@ -55,7 +54,7 @@ case $_o in *"[OK]   1 runtime and test deps present; 1 optional not"*) ;;
   *) fail "a good list was not counted: $_o" ;; esac
 printf 'runtime deb x y\n' > "$L"
 _o=$(chk check) || :
-case $_o in *"unknown kind 'deb'"*"[FAIL] share/deps is malformed"*) ;;
+case $_o in *"unknown kind 'deb'"*"[FAIL] list is malformed"*) ;;
   *) fail "a malformed list was not named: $_o" ;; esac
 
 # --- need: present goes on, missing SKIPs naming the package, undeclared
