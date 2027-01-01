@@ -21,7 +21,10 @@ runtime cmd systemd-run systemd
 runtime cmd busctl    systemd
 
 # --- optional --------------------------------------------------------------
-# the compositor usher places windows for (wayfire-mods builds it)
+# the compositor usher places windows for (wayfire-mods builds it). OPTIONAL
+# ON PURPOSE (tackup, 2026-12-31): a system check runs as root without
+# /opt/wayfire/bin on PATH, and wayfire is built AFTER usher installs, so
+# as runtime it would FAIL every box and roll back a fresh one.
 optional cmd wayfire  -
 # output power: without it a screen put to sleep reads as a map edit
 optional cmd wlopm    wlopm
