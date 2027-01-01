@@ -41,6 +41,7 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -9942,8 +9943,12 @@ def _t_roster(ck):
             finally:
                 engine.logline = _rl
             ck("a-surviving-app-is-not-reported", _said == [])
+            # THE GROUP, NOT THE SHELL: `sh -c` forks its sleep, and killing
+            # only the shell left it running (test/run's LEFT RUNNING,
+            # agent-tools 84f2097). _spawn_watched gives each its own session.
             for _pr, _pa, _ in _w:
-                _pr.kill()
+                os.killpg(_pr.pid, signal.SIGKILL)
+                _pr.wait()
             ck("roster-launch-spawns-through-the-registry",
                n == 1 and spawned == [["true"]])
             ck("roster-launch-starts-nothing-already-live",
